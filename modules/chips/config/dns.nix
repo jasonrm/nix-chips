@@ -18,7 +18,9 @@
       expected=$(printf '%s\n' "${resolverContent}")
 
       if [ -f "${resolverFile}" ] && [ "$(cat "${resolverFile}")" = "$expected" ]; then
-        echo "Resolver file ${resolverFile} already up to date"
+        if [ "''${NIX_CHIPS_VERBOSE:-0}" = 1 ]; then
+          echo "Resolver file ${resolverFile} already up to date"
+        fi
       else
         echo "Creating ${resolverFile}..."
         [ -d /etc/resolver ] || sudo mkdir -p /etc/resolver

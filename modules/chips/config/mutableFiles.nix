@@ -99,7 +99,9 @@
 
     if [ -f "$mutable_dest" ]; then
       if ${pkgs.diffutils}/bin/cmp -s "$mutable_dest" "$mutable_effective_src"; then
-        echo "mutable file unchanged: $mutable_dest"
+        if [ "''${NIX_CHIPS_VERBOSE:-0}" = 1 ]; then
+          echo "mutable file unchanged: $mutable_dest"
+        fi
         exit 0
       fi
 

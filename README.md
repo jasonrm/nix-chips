@@ -80,6 +80,16 @@ use flake ".#${dev_shell}"
 
 ### devShell hooks
 
+Routine no-op messages (unchanged mutable files, already-configured loopback
+aliases and DNS resolvers) are quiet by default. To show them, put
+`export NIX_CHIPS_VERBOSE=1` in `.envrc.private` (loaded before `use flake`),
+then run `direnv reload`. Unset it or set it to `0` to restore quiet output.
+The same flag works with `nix develop` and standalone setup commands.
+File creation/change notices, diffs, setup actions, warnings, and errors remain
+visible. This flag does not control direnv's own logging or custom hooks.
+Custom hooks can use `if [ "${NIX_CHIPS_VERBOSE:-0}" = 1 ]; then ...; fi`
+for their routine status messages.
+
 Modules contribute two kinds of hooks. `devShell.activationHooks` run on every activation and only export environment (for example loading decrypted env files). `devShell.shellHooks` are the setup hooks that write project state: symlinked generated configs (`Taskfile.yml`, `lefthook.yml`, ...), decrypted secrets, mutable files.
 
 Setup hooks run once per *generation* per entry directory. A generation is one fresh evaluation of the flake by nix-direnv, which happens on `direnv reload` or when `flake.nix` / `flake.lock` is newer than the cache. Entering the directory again or opening a new terminal only reloads the cached environment. Concurrent setup runs that share `dir.data` are serialized across the generation check, hooks, and marker update. Consequences:

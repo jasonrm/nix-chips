@@ -15,7 +15,9 @@
 
       # Add loopback alias on macOS (requires sudo)
       if ifconfig lo0 | grep -q "inet ${cfg.address} "; then
-        echo "Loopback alias ${cfg.address} already configured on lo0"
+        if [ "''${NIX_CHIPS_VERBOSE:-0}" = 1 ]; then
+          echo "Loopback alias ${cfg.address} already configured on lo0"
+        fi
       else
         echo "Adding loopback alias ${cfg.address} to lo0..."
         sudo ifconfig lo0 alias ${cfg.address}
@@ -27,7 +29,9 @@
       set -euo pipefail
 
       # Linux routes all of 127.0.0.0/8 natively
-      echo "Loopback address ${cfg.address} is available (Linux handles 127.0.0.0/8 natively)"
+      if [ "''${NIX_CHIPS_VERBOSE:-0}" = 1 ]; then
+        echo "Loopback address ${cfg.address} is available (Linux handles 127.0.0.0/8 natively)"
+      fi
     ''
   );
 
