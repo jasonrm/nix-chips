@@ -60,6 +60,12 @@ in {
         description = "Directory containing Docker image configurations.";
       };
 
+      nomadJobs = mkOption {
+        type = types.nullOr types.path;
+        default = null;
+        description = "Directory containing Nomad job configurations targeting nomad-driver-nix.";
+      };
+
       nixosModules = mkOption {
         type = types.nullOr types.path;
         default = null;

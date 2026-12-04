@@ -97,19 +97,45 @@ with nixpkgs.lib; let
   mkPackagesOverlay = packagesDir: final: prev:
     callPackageFiles prev (filesOrEmpty packagesDir);
 
+  readDeployEnv = name: default: let
+    val = builtins.getEnv name;
+  in
+    if val != ""
+    then val
+    else default;
+
+  deployContext = {
+    env = readDeployEnv "NIX_CHIPS_DEPLOY_ENV" "default";
+    namespace = readDeployEnv "NIX_CHIPS_DEPLOY_NAMESPACE" "default";
+    baseDomain = readDeployEnv "NIX_CHIPS_DEPLOY_BASE_DOMAIN" "preview.example.com";
+    src = let
+      p = builtins.getEnv "NIX_CHIPS_DEPLOY_SRC";
+    in
+      if p != ""
+      then builtins.toPath p
+      else null;
+    targetSystem = readDeployEnv "NIX_CHIPS_DEPLOY_TARGET_SYSTEM" "x86_64-linux";
+    rev = readDeployEnv "NIX_CHIPS_DEPLOY_REV" "";
+  };
+
   evalChipsModules = {
     pkgs,
     system,
     modules ? [],
+    extraSpecialArgs ? {},
   }:
     (evalModules {
       inherit modules;
-      specialArgs = {
-        inherit pkgs system;
-        chips = chipsSelf;
-        inputs = contextInputs;
-        modulesPath = pkgs.path + "/nixos/modules";
-      };
+      specialArgs =
+        {
+          inherit pkgs system;
+          chips = chipsSelf;
+          inputs = contextInputs;
+          modulesPath = pkgs.path + "/nixos/modules";
+          deploy = deployContext;
+          targetPkgs = pkgsFor deployContext.targetSystem;
+        }
+        // extraSpecialArgs;
     }).config;
 
   useDevShells = {
@@ -160,6 +186,29 @@ with nixpkgs.lib; let
                 inherit pkgs system;
                 modules = modules ++ [nixFile];
               }).dockerImages.output;
+          })
+          nixFiles
+        );
+      }
+    )).legacyPackages;
+
+  useNomadJobs = {
+    nomadJobsDir,
+    modules,
+  }: let
+    nixFiles = nixFilesIn nomadJobsDir;
+  in
+    (eachSupportedSystem (
+      system: let
+        pkgs = pkgsFor system;
+      in {
+        legacyPackages = foldl recursiveUpdate {} (
+          map (nixFile: {
+            nomadJobs =
+              (evalChipsModules {
+                inherit pkgs system;
+                modules = modules ++ [nixFile];
+              }).nomadJobs.output;
           })
           nixFiles
         );
@@ -368,6 +417,9 @@ with nixpkgs.lib; let
       unstableOverlay
       nixpkgs-staging.overlays.default
       (final: prev: {
+        chips-deploy = final.writeShellScriptBin "deploy" ''
+          exec ${final.bun}/bin/bun run ${../deploy}/cli.ts "$@"
+        '';
         go-task = (prev.go-task.override {buildGoModule = final.buildGo126Module;}).overrideAttrs {
           version = "3.54.0-osc-7501";
           src = task-src;
@@ -382,6 +434,11 @@ with nixpkgs.lib; let
 
   dockerImages = optionalAttrs (cfg.sources.dockerImages != null) (useDockerImages {
     dockerImagesDir = cfg.sources.dockerImages;
+    modules = nixChipModules ++ nixosShimModules ++ sharedChipModules;
+  });
+
+  nomadJobs = optionalAttrs (cfg.sources.nomadJobs != null) (useNomadJobs {
+    nomadJobsDir = cfg.sources.nomadJobs;
     modules = nixChipModules ++ nixosShimModules ++ sharedChipModules;
   });
 
@@ -484,6 +541,7 @@ with nixpkgs.lib; let
 in
   mergeOutputs [
     {legacyPackages = homeConfigurations;}
+    {legacyPackages = nomadJobs;}
     perSystemAttrs
     chipsOutput
     cfg.outputs

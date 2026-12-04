@@ -33,6 +33,8 @@
       }: {
         formatter = pkgs.alejandra;
         checks.taskfile = import ./tests/taskfile.nix {inherit pkgs;};
+        checks.nomad-job = import ./tests/nomad-job.nix {inherit pkgs self;};
+        packages.chips-deploy = pkgs.chips-deploy;
         packages.docs-data = pkgs.callPackage ./docs/generate-options.nix {
           inherit self;
         };

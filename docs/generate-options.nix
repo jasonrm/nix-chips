@@ -220,6 +220,7 @@
       "devShell"
       "dir"
       "dockerImages"
+      "nomadJobs"
       "ports"
       "programs"
       "project"
