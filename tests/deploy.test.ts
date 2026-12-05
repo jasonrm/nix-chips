@@ -461,6 +461,15 @@ describe("deploy CLI orchestration with mock Nomad API", () => {
     );
   });
 
+  test("skips remote realization when target store paths already exist on targetHost", async () => {
+    const { nixCalls, output, baseDeps } = makeFixture();
+    baseDeps.nix.findMissingTargetPaths = async () => [];
+    const code = await runDeployCli([], baseDeps);
+    expect(code).toBe(0);
+    expect(nixCalls.some((c) => c.startsWith("realize:"))).toBe(false);
+    expect(output.join("\n")).toContain("already present on ssh-ng://build-host");
+  });
+
   test("deploy rm purges job and only purgeOnRemove variables", async () => {
     const { requests, baseDeps } = makeFixture();
     const code = await runDeployCli(["rm"], baseDeps);

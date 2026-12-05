@@ -314,18 +314,36 @@ export async function runDeployCli(
       );
     }
 
-    if (targetAttrs.length > 0 && targetHost) {
+    if (meta.targetDerivations.length > 0 && targetHost) {
       tasks.push(
         (async () => {
+          let missingAttrs = targetAttrs;
+          if (nix.findMissingTargetPaths) {
+            const storePaths = meta.targetDerivations
+              .map((d) => d.storePath)
+              .filter((p): p is string => Boolean(p));
+            const missingSet = new Set(
+              await nix.findMissingTargetPaths(targetHost, storePaths),
+            );
+            missingAttrs = meta.targetDerivations
+              .filter((d) => !d.storePath || missingSet.has(d.storePath))
+              .map((d) => d.attr);
+          }
+          if (missingAttrs.length === 0) {
+            out(
+              `[build:target] ${meta.targetDerivations.length} ${meta.targetSystem} package(s) already present on ${targetHost}`,
+            );
+            return;
+          }
           out(
-            `[build:target] realizing ${targetAttrs.length} ${meta.targetSystem} package(s) on ${targetHost}...`,
+            `[build:target] realizing ${missingAttrs.length} ${meta.targetSystem} package(s) on ${targetHost}...`,
           );
           await nix.realizeTargetPackages(
             flakeRef,
             hostSystem,
             jobAttr,
             targetHost,
-            targetAttrs,
+            missingAttrs,
             nixEnv,
           );
         })(),

@@ -29,6 +29,10 @@ export interface NixRunner {
     env: NixDeployEnv,
   ): Promise<void>;
   copyPathsToTarget(targetHost: string, storePaths: string[]): Promise<void>;
+  findMissingTargetPaths?(
+    targetHost: string,
+    storePaths: string[],
+  ): Promise<string[]>;
   realizeTargetPackages(
     flakeRef: string,
     hostSystem: string,
@@ -125,6 +129,38 @@ export function createNixRunner(): NixRunner {
         "--no-check-sigs",
         ...storePaths,
       ]);
+    },
+
+    async findMissingTargetPaths(targetHost, storePaths) {
+      if (storePaths.length === 0) return [];
+      const proc = Bun.spawn(
+        ["nix", "path-info", "--store", targetHost, "--json", ...storePaths],
+        {
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const [stdout, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        proc.exited,
+      ]);
+      if (exitCode !== 0) {
+        return storePaths;
+      }
+      try {
+        const parsed = JSON.parse(stdout) as
+          | Record<string, unknown>
+          | Array<{ path?: string }>;
+        if (Array.isArray(parsed)) {
+          const present = new Set(
+            parsed.map((item) => item.path).filter((p): p is string => Boolean(p)),
+          );
+          return storePaths.filter((p) => !present.has(p));
+        }
+        return storePaths.filter((p) => parsed[p] == null);
+      } catch {
+        return storePaths;
+      }
     },
 
     async realizeTargetPackages(
