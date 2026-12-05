@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { VariableSpec } from "./types.ts";
@@ -57,6 +57,9 @@ export function createArcanumDecryptor(identity?: string): DecryptFileFn {
     }
 
     const promise = (async () => {
+      if (!existsSync(agePath)) {
+        throw new Error(`arcanum ciphertext file does not exist: ${agePath}`);
+      }
       const dir = mkdtempSync(join(tmpdir(), "chips-deploy-secret-"));
       try {
         chmodSync(dir, 0o700);
@@ -71,11 +74,20 @@ export function createArcanumDecryptor(identity?: string): DecryptFileFn {
           stdout: "pipe",
           stderr: "pipe",
         });
-        const exitCode = await proc.exited;
+        const [stdout, stderr, exitCode] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
         if (exitCode !== 0) {
-          const stderr = await new Response(proc.stderr).text();
           throw new Error(
             `arcanum decrypt failed for ${agePath} (exit ${exitCode}): ${stderr.trim()}`,
+          );
+        }
+        if (!existsSync(outPath)) {
+          const detail = [stderr.trim(), stdout.trim()].filter(Boolean).join(" | ");
+          throw new Error(
+            `arcanum decrypt produced no output for ${agePath}${detail ? `: ${detail}` : ""}`,
           );
         }
         chmodSync(outPath, 0o600);

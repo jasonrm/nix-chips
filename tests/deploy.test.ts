@@ -481,4 +481,57 @@ describe("deploy CLI orchestration with mock Nomad API", () => {
     expect(output[0]).toContain("demo-eng-4120");
     expect(output[0]).toContain("https://demo.eng-4120.preview.example.com");
   });
+
+  test("waitForDeployment ignores stale failed allocations from earlier evaluations", async () => {
+    let poll = 0;
+    const client = new NomadClient({
+      addr: "http://127.0.0.1:4646",
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        const parsed = new URL(
+          typeof input === "string" ? input : input.toString(),
+        );
+        if (parsed.pathname.endsWith("/allocations")) {
+          poll += 1;
+          const staleFailed = {
+            ID: "old-failed-1",
+            Name: "demo.app[0]",
+            JobID: "demo",
+            EvalID: "eval-old",
+            ClientStatus: "failed",
+            DesiredStatus: "run",
+            ClientDescription: "Failed tasks",
+          };
+          if (poll === 1) {
+            return Response.json([staleFailed]);
+          }
+          return Response.json([
+            staleFailed,
+            {
+              ID: "new-ok-2",
+              Name: "demo.app[0]",
+              JobID: "demo",
+              EvalID: "eval-new",
+              ClientStatus: "running",
+              DesiredStatus: "run",
+            },
+          ]);
+        }
+        if (parsed.pathname.startsWith("/v1/evaluation/")) {
+          return Response.json({
+            ID: "eval-new",
+            Status: "pending",
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch,
+    });
+
+    await expect(
+      client.waitForDeployment("demo", "eval-new", "preview", {
+        pollIntervalMs: 5,
+        timeoutMs: 2000,
+      }),
+    ).resolves.toBeUndefined();
+    expect(poll).toBe(2);
+  });
 });

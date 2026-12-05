@@ -888,17 +888,22 @@ with lib; let
     };
   };
 
+  materializeSecretPath = p:
+    if builtins.isPath p
+    then "${p}"
+    else p;
+
   renderVariableManifest = _: v: {
     inherit (v) path staticItems purgeOnRemove;
     baseFile =
       if v.baseFile != null
-      then toString v.baseFile
+      then materializeSecretPath v.baseFile
       else null;
-    envFiles = map toString v.envFiles;
-    rawFiles = mapAttrs (_: toString) v.rawFiles;
+    envFiles = map materializeSecretPath v.envFiles;
+    rawFiles = mapAttrs (_: materializeSecretPath) v.rawFiles;
     bindings =
       mapAttrs (_: b: {
-        source = toString b.source;
+        source = materializeSecretPath b.source;
         inherit (b) key;
       })
       v.bindings;

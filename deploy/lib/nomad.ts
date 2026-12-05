@@ -86,6 +86,13 @@ export interface NomadDeployment {
   >;
 }
 
+export interface NomadEvaluation {
+  ID: string;
+  Status: string;
+  DeploymentID?: string;
+  QueuedAllocations?: Record<string, number>;
+}
+
 export interface NomadVariable {
   Namespace: string;
   Path: string;
@@ -233,6 +240,29 @@ export class NomadClient {
     );
   }
 
+  async getEvaluation(
+    evalId: string,
+    namespace: string,
+  ): Promise<NomadEvaluation | null> {
+    const id = encodeURIComponent(evalId);
+    const ns = encodeURIComponent(namespace);
+    const url = `${this.baseUrl}/v1/evaluation/${id}?namespace=${ns}`;
+    const res = await this.fetchImpl(url, {
+      method: "GET",
+      headers: this.headers(),
+    });
+    if (res.status === 404) {
+      return null;
+    }
+    if (!res.ok) {
+      const text = (await res.text()).trim();
+      throw new Error(
+        `Nomad GET /v1/evaluation/${evalId} failed (${res.status}): ${text || res.statusText}`,
+      );
+    }
+    return (await res.json()) as NomadEvaluation;
+  }
+
   async getVariable(
     path: string,
     namespace: string,
@@ -345,8 +375,30 @@ export class NomadClient {
 
     while (Date.now() < deadline) {
       const allocs = await this.getJobAllocations(jobId, namespace);
-      const relevant = allocs.filter((a) => a.EvalID === evalId || a.DesiredStatus === "run");
-      const current = relevant.length > 0 ? relevant : allocs;
+      const evalAllocs = evalId ? allocs.filter((a) => a.EvalID === evalId) : [];
+
+      let current: NomadAllocation[];
+      let evalDeploymentId: string | undefined;
+      if (evalId && evalAllocs.length > 0) {
+        current = evalAllocs;
+      } else if (evalId) {
+        const evaluation = await this.getEvaluation(evalId, namespace);
+        evalDeploymentId = evaluation?.DeploymentID || undefined;
+        const queuedCount = Object.values(evaluation?.QueuedAllocations ?? {}).reduce(
+          (sum, count) => sum + count,
+          0,
+        );
+        if (evaluation && evaluation.Status === "complete" && !evalDeploymentId && queuedCount === 0) {
+          // No-op evaluation (unchanged job): verify currently desired allocations.
+          current = allocs.filter((a) => a.DesiredStatus === "run");
+        } else {
+          // Evaluation is still scheduling new allocations; do not inspect stale allocs.
+          current = [];
+        }
+      } else {
+        const running = allocs.filter((a) => a.DesiredStatus === "run");
+        current = running.length > 0 ? running : allocs;
+      }
 
       for (const alloc of current) {
         const shortId = alloc.ID.slice(0, 8);
@@ -364,7 +416,8 @@ export class NomadClient {
       }
 
       // Check deployment status when Nomad created one (service jobs with update stanza).
-      const deploymentId = current.find((a) => a.DeploymentID)?.DeploymentID;
+      const deploymentId =
+        current.find((a) => a.DeploymentID)?.DeploymentID || evalDeploymentId;
       if (deploymentId) {
         const dep = await this.getDeployment(deploymentId, namespace);
         if (dep.Status === "successful") {
