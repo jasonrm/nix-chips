@@ -42,11 +42,11 @@
         "utils": "utils"
       },
       "locked": {
-        "lastModified": 1793200824,
-        "narHash": "sha256-wL+ZGLEMk4SNMTaGrX88FFwFanx+wi103v1IQzHQ02M=",
+        "lastModified": 1795630558,
+        "narHash": "sha256-DgQWq+QXXSkT9M63jQgwdj9lEGiT/XYXx750M/Z1/10=",
         "owner": "jasonrm",
         "repo": "nixpkgs-staging",
-        "rev": "c961dab628bf2cb1ddd78694d6ee0aec1304c9a6",
+        "rev": "a66045efeadead64f880870f3971c695e206cfd2",
         "type": "github"
       },
       "original": {
