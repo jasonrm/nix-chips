@@ -1,5 +1,25 @@
 {
   "nodes": {
+    "blaze": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797108615,
+        "narHash": "sha256-rekEA8hPN+Jvo85m/a8gF4jkEj8SXEZ+Gu+E0SlN4pI=",
+        "owner": "indexable-inc",
+        "repo": "blaze",
+        "rev": "5b1080f99bbbdea09b468268ba8d11449a11c4c9",
+        "type": "github"
+      },
+      "original": {
+        "owner": "indexable-inc",
+        "repo": "blaze",
+        "type": "github"
+      }
+    },
     "flake-compat": {
       "flake": false,
       "locked": {
@@ -57,6 +77,7 @@
     },
     "root": {
       "inputs": {
+        "blaze": "blaze",
         "nixpkgs": "nixpkgs",
         "nixpkgs-staging": "nixpkgs-staging",
         "task-src": "task-src"

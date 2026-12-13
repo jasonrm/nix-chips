@@ -4,6 +4,9 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
+    blaze.url = "github:indexable-inc/blaze";
+    blaze.inputs.nixpkgs.follows = "nixpkgs";
+
     task-src = {
       url = "github:jasonrm/task/osc-7501";
       flake = false;

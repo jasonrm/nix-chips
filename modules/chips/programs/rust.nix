@@ -1,5 +1,7 @@
 {
   pkgs,
+  chips,
+  system,
   lib,
   config,
   ...
@@ -104,6 +106,7 @@ in {
   options = with lib.types; {
     programs.rust = {
       enable = mkEnableOption "rust support";
+      enableBlaze = mkEnableOption "the Blaze CLI in the dev shell (aarch64-darwin and aarch64-linux only)";
 
       contents = mkOption {
         type = listOf package;
@@ -231,7 +234,12 @@ in {
     };
 
     devShell = {
-      nativeBuildInputs = [toolchain-with-path];
+      nativeBuildInputs =
+        [toolchain-with-path]
+        ++ optional cfg.enableBlaze (
+          chips.inputs.blaze.packages.${system}.default
+          or (throw "programs.rust.enableBlaze: upstream Blaze does not provide a package for ${system}")
+        );
       contents = [pkgs.libiconv];
       environment = [
         "RUST_TOOLCHAIN_BIN=${cfg.toolchain}/bin"
