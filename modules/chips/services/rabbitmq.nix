@@ -4,193 +4,93 @@
   config,
   ...
 }: let
-  inherit
-    (lib)
-    concatStringsSep
-    elem
-    generators
-    mkDefault
-    mkEnableOption
-    mkIf
-    mkOption
-    mkPackageOption
-    optional
-    optionalAttrs
-    types
-    ;
-
+  inherit (import ./_helpers.nix lib) dirs0755 ifThen opt;
   cfg = config.services.rabbitmq;
-  hasStomp = elem "rabbitmq_web_stomp" cfg.plugins;
+  hasStomp = lib.elem "rabbitmq_web_stomp" cfg.plugins;
   stompPort = 15674;
-  domain = config.project.domainSuffix;
-  stompHost = "stomp.${domain}";
-  mgmtHost = "rabbitmq.${domain}";
+  stompHost = "stomp.${config.project.domainSuffix}";
+  mgmtHost = "rabbitmq.${config.project.domainSuffix}";
   proxyActive = config.project.proxy != "none";
-  proxyPort =
-    if config.project.proxy == "traefik" && !config.services.traefik.enableHttps
-    then config.ports.http
-    else config.ports.https;
-
-  configFileContent = generators.toKeyValue {} cfg.configItems;
-  configFile = pkgs.writeText "rabbitmq.conf" configFileContent;
-  advancedConfigFile = pkgs.writeText "advanced.config" cfg.config;
-  enabledPluginsFile = pkgs.writeText "enabled_plugins" "[ ${concatStringsSep "," cfg.plugins} ].\n";
-
-  rabbitmqExec = pkgs.writeShellScriptBin "rabbitmq-exec" ''
-    set -euo pipefail
-    export HOME=${lib.escapeShellArg cfg.dataDir}
-    export RABBITMQ_HOME=${lib.escapeShellArg cfg.dataDir}
-    export RABBITMQ_MNESIA_BASE=${lib.escapeShellArg "${cfg.dataDir}/mnesia"}
-    export RABBITMQ_LOG_BASE=${lib.escapeShellArg "${cfg.dataDir}/log"}
-    export RABBITMQ_LOGS="-"
-    export RABBITMQ_CONFIG_FILE=${configFile}
-    export RABBITMQ_ENABLED_PLUGINS_FILE=${enabledPluginsFile}
-    ${lib.optionalString (cfg.pluginDirs != []) "export RABBITMQ_PLUGINS_DIR=${lib.escapeShellArg (concatStringsSep ":" cfg.pluginDirs)}"}
-    ${lib.optionalString (cfg.config != "") "export RABBITMQ_ADVANCED_CONFIG_FILE=${advancedConfigFile}"}
-    mkdir -p "$RABBITMQ_MNESIA_BASE" "$RABBITMQ_LOG_BASE"
-    exec ${cfg.package}/sbin/rabbitmq-server
-  '';
+  proxyPort = ifThen (config.project.proxy == "traefik" && !config.services.traefik.enableHttps) config.ports.http config.ports.https;
+  confFile = pkgs.writeText "rabbitmq.conf" (lib.generators.toKeyValue {} cfg.configItems);
+  advFile = pkgs.writeText "advanced.config" cfg.config;
+  pluginsFile = pkgs.writeText "enabled_plugins" "[ ${lib.concatStringsSep "," cfg.plugins} ].\n";
 in {
-  imports = [];
-
-  options.services.rabbitmq = with types; {
-    enable = mkEnableOption "RabbitMQ server";
-
-    package = mkPackageOption pkgs "rabbitmq-server" {};
-
-    listenAddress = mkOption {
-      type = str;
-      default = config.project.address;
-      description = "IP address RabbitMQ binds to for AMQP connections.";
-    };
-
-    port = mkOption {
-      type = port;
-      default = 5672;
-      description = "Port RabbitMQ listens on for AMQP connections.";
-    };
-
-    dataDir = mkOption {
-      type = str;
-      default = "${config.dir.data}/rabbitmq";
-      description = "Data directory for RabbitMQ.";
-    };
-
-    plugins = mkOption {
-      type = listOf str;
-      default = [];
-      description = "RabbitMQ plugin names to enable.";
-    };
-
-    pluginDirs = mkOption {
-      type = listOf path;
-      default = [];
-      description = "Directories containing external RabbitMQ plugins.";
-    };
-
+  options.services.rabbitmq = with lib.types; {
+    enable = lib.mkEnableOption "RabbitMQ server";
+    package = lib.mkPackageOption pkgs "rabbitmq-server" {};
+    listenAddress = opt str config.project.address;
+    port = opt port 5672;
+    dataDir = opt str "${config.dir.data}/rabbitmq";
+    plugins = opt (listOf str) [];
+    pluginDirs = opt (listOf path) [];
     managementPlugin = {
-      enable = mkOption {
-        type = bool;
-        default = true;
-        description = "Enable the RabbitMQ management plugin.";
-      };
-      port = mkOption {
-        type = port;
-        default = 15672;
-        description = "Port for the RabbitMQ management UI/API.";
-      };
+      enable = opt bool true;
+      port = opt port 15672;
     };
-
-    configItems = mkOption {
-      type = attrsOf str;
-      default = {};
-      description = "Key-value configuration written to rabbitmq.conf.";
-    };
-
-    config = mkOption {
-      type = lines;
-      default = "";
-      description = "Verbatim Erlang-syntax advanced.config contents.";
-    };
+    configItems = opt (attrsOf str) {};
+    config = opt lines "";
   };
 
-  config = mkIf cfg.enable {
+  config = lib.mkIf cfg.enable {
     services.rabbitmq = {
       configItems =
-        {
-          "listeners.tcp.1" = mkDefault "${cfg.listenAddress}:${toString cfg.port}";
-        }
-        // optionalAttrs cfg.managementPlugin.enable {
-          "management.tcp.port" = mkDefault (toString cfg.managementPlugin.port);
-          "management.tcp.ip" = mkDefault cfg.listenAddress;
-          "management_agent.disable_metrics_collector" = mkDefault "true";
-          "total_memory_available_override_value" = mkDefault "4GB";
+        {"listeners.tcp.1" = lib.mkDefault "${cfg.listenAddress}:${toString cfg.port}";}
+        // lib.optionalAttrs cfg.managementPlugin.enable {
+          "management.tcp.port" = lib.mkDefault (toString cfg.managementPlugin.port);
+          "management.tcp.ip" = lib.mkDefault cfg.listenAddress;
+          "management_agent.disable_metrics_collector" = lib.mkDefault "true";
+          "total_memory_available_override_value" = lib.mkDefault "4GB";
         };
-      plugins = optional cfg.managementPlugin.enable "rabbitmq_management";
+      plugins = lib.optional cfg.managementPlugin.enable "rabbitmq_management";
     };
 
     services.managed.rabbitmq = {
       enable = true;
-      command = "${rabbitmqExec}/bin/rabbitmq-exec";
+      command = "${cfg.package}/sbin/rabbitmq-server";
       workingDirectory = cfg.dataDir;
-      dirs = {
-        ${cfg.dataDir}.mode = "0755";
-        "${cfg.dataDir}/mnesia".mode = "0755";
-        "${cfg.dataDir}/log".mode = "0755";
-      };
-      ports =
+      env =
         {
-          amqp = cfg.port;
+          HOME = cfg.dataDir;
+          RABBITMQ_HOME = cfg.dataDir;
+          RABBITMQ_MNESIA_BASE = "${cfg.dataDir}/mnesia";
+          RABBITMQ_LOG_BASE = "${cfg.dataDir}/log";
+          RABBITMQ_LOGS = "-";
+          RABBITMQ_CONFIG_FILE = "${confFile}";
+          RABBITMQ_ENABLED_PLUGINS_FILE = "${pluginsFile}";
         }
-        // optionalAttrs cfg.managementPlugin.enable {
-          management = cfg.managementPlugin.port;
-        }
-        // optionalAttrs hasStomp {
-          stomp = stompPort;
-        };
+        // lib.optionalAttrs (cfg.pluginDirs != []) {RABBITMQ_PLUGINS_DIR = lib.concatStringsSep ":" cfg.pluginDirs;}
+        // lib.optionalAttrs (cfg.config != "") {RABBITMQ_ADVANCED_CONFIG_FILE = "${advFile}";};
+      dirs = dirs0755 [cfg.dataDir "${cfg.dataDir}/mnesia" "${cfg.dataDir}/log"];
+      ports = {amqp = cfg.port;} // lib.optionalAttrs cfg.managementPlugin.enable {management = cfg.managementPlugin.port;} // lib.optionalAttrs hasStomp {stomp = stompPort;};
       readiness.tcp = "${cfg.listenAddress}:${toString cfg.port}";
       routes =
-        (optional cfg.managementPlugin.enable {
+        lib.optional cfg.managementPlugin.enable {
           host = mgmtHost;
           port = "management";
           adminLink = {
             name = "RabbitMQ";
             path = "/";
           };
-        })
-        ++ (optional hasStomp {
+        }
+        ++ lib.optional hasStomp {
           host = stompHost;
           port = "stomp";
-        });
+        };
       runtimeEnv =
         {
           RABBITMQ_HOST = cfg.listenAddress;
           RABBITMQ_PORT = toString cfg.port;
         }
-        // optionalAttrs hasStomp {
-          RABBITMQ_STOMP_HOST =
-            if proxyActive
-            then stompHost
-            else cfg.listenAddress;
-          RABBITMQ_STOMP_PORT = toString (
-            if proxyActive
-            then proxyPort
-            else stompPort
-          );
+        // lib.optionalAttrs hasStomp {
+          RABBITMQ_STOMP_HOST = ifThen proxyActive stompHost cfg.listenAddress;
+          RABBITMQ_STOMP_PORT = toString (ifThen proxyActive proxyPort stompPort);
         }
-        // optionalAttrs cfg.managementPlugin.enable {
-          RABBITMQ_MANAGEMENT_HOST =
-            if proxyActive
-            then mgmtHost
-            else cfg.listenAddress;
-          RABBITMQ_MANAGEMENT_PORT = toString (
-            if proxyActive
-            then proxyPort
-            else cfg.managementPlugin.port
-          );
+        // lib.optionalAttrs cfg.managementPlugin.enable {
+          RABBITMQ_MANAGEMENT_HOST = ifThen proxyActive mgmtHost cfg.listenAddress;
+          RABBITMQ_MANAGEMENT_PORT = toString (ifThen proxyActive proxyPort cfg.managementPlugin.port);
         };
     };
-
     devShell.contents = [cfg.package];
   };
 }

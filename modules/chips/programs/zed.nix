@@ -6,47 +6,26 @@
 }: let
   inherit (lib) mkEnableOption mkIf mkOption types;
   cfg = config.programs.zed;
-
   jsonFormat = pkgs.formats.json {};
-  zedSettingsJson = jsonFormat.generate "zed-settings.json" cfg.settings;
-  zedTasksJson = jsonFormat.generate "zed-tasks.json" cfg.tasks;
+  mkOpt = type: default: mkOption {inherit type default;};
+  mkFile = name: data: {
+    inherit (cfg) targets;
+    strategy = "merge";
+    format = "jsonc";
+    source = jsonFormat.generate name data;
+  };
 in {
   options.programs.zed = with types; {
     enable = mkEnableOption "Zed support";
-
-    targets = mkOption {
-      type = listOf str;
-      default = ["."];
-      description = "Relative target directories (from dir.project) receiving .zed configuration via project.files.";
-    };
-
-    settings = mkOption {
-      type = jsonFormat.type;
-      default = {};
-      description = "Project level settings (.zed/settings.json).";
-    };
-
-    tasks = mkOption {
-      type = listOf jsonFormat.type;
-      default = [];
-      description = "Optional Zed task definitions written to .zed/tasks.json.";
-    };
+    targets = mkOpt (listOf str) ["."];
+    settings = mkOpt jsonFormat.type {};
+    tasks = mkOpt (listOf jsonFormat.type) [];
   };
 
   config = mkIf (cfg.enable && cfg.targets != []) {
     project.files = {
-      ".zed/settings.json" = {
-        inherit (cfg) targets;
-        strategy = "merge";
-        format = "jsonc";
-        source = zedSettingsJson;
-      };
-      ".zed/tasks.json" = mkIf (cfg.tasks != []) {
-        inherit (cfg) targets;
-        strategy = "merge";
-        format = "jsonc";
-        source = zedTasksJson;
-      };
+      ".zed/settings.json" = mkFile "zed-settings.json" cfg.settings;
+      ".zed/tasks.json" = mkIf (cfg.tasks != []) (mkFile "zed-tasks.json" cfg.tasks);
     };
   };
 }

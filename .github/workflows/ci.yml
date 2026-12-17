@@ -21,3 +21,8 @@ jobs:
       - uses: DeterminateSystems/nix-installer-action@v23
       - uses: DeterminateSystems/magic-nix-cache-action@v15
       - run: nix flake check --print-build-logs
+      - run: |
+          DATA_OUT="$(nix build .#docs-data --no-link --print-out-paths)"
+          rm -rf docs/public/data && mkdir -p docs/public/data
+          cp -R "$DATA_OUT"/. docs/public/data/ && chmod -R u+w docs/public/data
+          nix shell nixpkgs#bun -c sh -c 'cd docs && bun install --frozen-lockfile && bun run build'

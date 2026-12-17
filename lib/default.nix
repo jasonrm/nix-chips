@@ -10,17 +10,11 @@
     }: let
       inherit (pkgs) lib;
       inherit (import ./discovery.nix {inherit lib;}) nixFilesIn;
-      baseModules =
-        [
-          (nixpkgs + "/lib/modules/generic/assertions.nix")
-          (nixpkgs + "/lib/modules/generic/meta-maintainers.nix")
-        ]
-        ++ lib.optionals includeChipsModules (
-          nixFilesIn ../modules/chips
-          ++ [../modules/nixos-shims/services/nginx.nix]
-        );
       raw = lib.evalModules {
-        modules = baseModules ++ modules;
+        modules =
+          [(nixpkgs + "/lib/modules/generic/assertions.nix") (nixpkgs + "/lib/modules/generic/meta-maintainers.nix")]
+          ++ lib.optionals includeChipsModules (nixFilesIn ../modules/chips ++ [../modules/nixos-shims/services/nginx.nix])
+          ++ modules;
         specialArgs =
           {
             inherit pkgs system;
@@ -55,15 +49,9 @@
       assertFn ? (_: true),
       includeChipsModules ? true,
     }: let
-      evaluated = testing.evalModule {
-        inherit pkgs modules extraSpecialArgs includeChipsModules;
-      };
-      ok = builtins.seq evaluated (assertFn evaluated);
+      ev = testing.evalModule {inherit pkgs modules extraSpecialArgs includeChipsModules;};
     in
-      assert ok;
-        pkgs.runCommand "check-${name}" {} ''
-          touch "$out"
-        '';
+      assert builtins.seq ev (assertFn ev); pkgs.runCommand "check-${name}" {} ''touch "$out"'';
   };
 in {
   apiVersion = 2;
@@ -77,7 +65,5 @@ in {
   inherit testing;
   mkFlake = import ./mkFlake.nix inputs;
   traefik = import ./traefik.nix {inherit (nixpkgs) lib;};
-  overlays = {
-    unstable = throw "nix-chips: chips.lib.overlays.unstable was removed; pkgs.unstable is now provided automatically when your flake has a `nixpkgs-unstable` input (passed to mkFlake via `inherit inputs;`)";
-  };
+  overlays.unstable = throw "nix-chips: chips.lib.overlays.unstable was removed; pkgs.unstable is provided automatically when nixpkgs-unstable is in inputs";
 }

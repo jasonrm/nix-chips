@@ -1,305 +1,127 @@
 #!/usr/bin/env bun
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-const [
-  optionsJsonPath,
-  outputDir,
-  moduleInventoryPath,
-  mkFlakeOptionsPath,
-  libTraefikPath,
-  appsPath,
-] = process.argv.slice(2);
-
-if (!optionsJsonPath || !outputDir) {
-  console.error(
-    "Usage: split-options.ts <options.json> <output-dir> [module-inventory.json] [mk-flake-options.json] [lib-traefik.json] [apps.json]",
-  );
+const [inputPath, outDir] = process.argv.slice(2);
+if (!inputPath || !outDir) {
+  console.error("Usage: split-options.ts <docs-input.json> <output-dir>");
   process.exit(1);
 }
 
-interface NixSpecial {
-  _type: "special";
-  kind: "function" | "derivation" | "complex" | "error";
-  name?: string;
-}
-
-interface NixLiteral {
-  _type: "literalExpression" | "literalMD";
-  text?: string;
-}
-
-interface NixOption {
+type NixOpt = {
   declarations: string[];
   description?: string;
   type?: string;
-  default?: NixSpecial | NixLiteral | unknown;
-  defaultText?: NixSpecial | NixLiteral | unknown;
-  example?: NixSpecial | NixLiteral | unknown;
+  default?: unknown;
+  defaultText?: unknown;
+  example?: unknown;
   readOnly?: boolean;
   hasDefault?: boolean;
-  loc?: string[];
-}
-
-interface SpecialEntry {
-  name: string;
-  type: string;
-  description: string;
-  example?: string;
-  snippet?: string;
-  readOnly?: boolean;
-  declarations: string[];
-}
-
-interface ModuleOption {
-  name: string;
-  type: string;
-  default?: string;
-  defaultText?: string;
-  description: string;
-  example?: string;
-  snippet?: string;
-  required?: boolean;
-  readOnly: boolean;
-  declarations: string[];
-}
-
-interface ModuleData {
+};
+type Opt = ReturnType<typeof toOpt>;
+type Doc = {
   modulePath: string;
   category: string;
   name: string;
-  options: ModuleOption[];
-}
-
-interface IndexEntry {
-  modulePath: string;
-  category: string;
-  name: string;
-  optionCount: number;
-  options: { name: string; type: string; description: string }[];
-}
-
-const rawOptions: Record<string, NixOption> = JSON.parse(
-  readFileSync(optionsJsonPath, "utf-8"),
-);
-const moduleInventory: string[] = moduleInventoryPath
-  ? JSON.parse(readFileSync(moduleInventoryPath, "utf-8"))
-  : [];
-
-function declarationToModulePath(decl: string): string | null {
-  const match = decl.match(
-    /^modules\/(chips|shared|nixos|nix-darwin|home-manager)\/(.+)\.nix$/,
-  );
-  if (match) {
-    return `${match[1]}/${match[2]}`;
-  }
-  return null;
-}
-
-function extractCategory(modulePath: string): string {
-  const parts = modulePath.split("/");
-  if (parts[0] === "chips" && parts.length >= 2) {
-    return `chips/${parts[1]}`;
-  }
-  return parts[0];
-}
-
-function extractModuleName(modulePath: string): string {
-  const parts = modulePath.split("/");
-  return parts[parts.length - 1] ?? modulePath;
-}
-
-function isSpecial(val: unknown): val is NixSpecial {
-  return (
-    typeof val === "object" &&
-    val !== null &&
-    "_type" in val &&
-    (val as { _type: string })._type === "special"
-  );
-}
-
-function isLiteral(val: unknown): val is NixLiteral {
-  return (
-    typeof val === "object" &&
-    val !== null &&
-    "_type" in val &&
-    ((val as { _type: string })._type === "literalExpression" ||
-      (val as { _type: string })._type === "literalMD")
-  );
-}
-
-const SPECIAL_DISPLAY: Record<NixSpecial["kind"], string> = {
-  function: "«function»",
-  derivation: "«derivation»",
-  complex: "«complex»",
-  error: "«error»",
+  options: Opt[];
+  title?: string;
+  sourceLabel?: string;
+  intro?: string;
+};
+type Input = {
+  options: Record<string, NixOpt>;
+  moduleInventory: string[];
+  mkFlake: Record<string, NixOpt>;
+  specialDocs: Doc[];
 };
 
-const SENTINEL_STRINGS = new Set([
-  "«function»",
-  "«derivation»",
-  "«complex»",
-  "«error»",
-  "‹name›",
-  "<value>",
-]);
+const SENTINELS = new Set(
+  "«function»,«derivation»,«complex»,«error»,‹name›,<value>".split(","),
+);
+const IDENT = /^[A-Za-z_][A-Za-z0-9_'-]*$/;
+const tag = (v: unknown) =>
+  v && typeof v === "object" ? (v as { _type?: string })._type : "";
+const isSpec = (v: unknown): v is { kind: string; name?: string } =>
+  tag(v) === "special";
+const isLit = (v: unknown): v is { _type: string; text?: string } =>
+  tag(v) === "literalExpression" || tag(v) === "literalMD";
+const escNix = (s: string) => JSON.stringify(s).replace(/\$\{/g, "\\${");
+const wrap = (o: string, c: string, xs: string[], d: number) => {
+  if (!xs.length) return o + c;
+  const flat = `${o} ${xs.join(" ")} ${c}`;
+  return flat.length <= 72 || d > 0
+    ? flat
+    : `${o}\n${xs.map((x) => `  ${x}`).join("\n")}\n${c}`;
+};
 
-function escapeNixString(s: string): string {
-  return `"${s
-    .replace(/\\/g, "\\\\")
-    .replace(/"/g, '\\"')
-    .replace(/\$\{/g, "\\${")
-    .replace(/\n/g, "\\n")
-    .replace(/\r/g, "\\r")
-    .replace(/\t/g, "\\t")}"`;
-}
-
-function formatNixAttrKey(key: string): string {
-  return /^[A-Za-z_][A-Za-z0-9_'-]*$/.test(key) ? key : escapeNixString(key);
-}
-
-function toNixExpression(val: unknown, depth = 0): string | undefined {
-  if (val === undefined) return undefined;
-  if (val === null) return "null";
-  if (typeof val === "boolean" || typeof val === "number") return String(val);
-
-  if (typeof val === "string") {
-    if (SENTINEL_STRINGS.has(val.trim())) return undefined;
-    return escapeNixString(val);
+function toNix(v: unknown, d = 0): string | undefined {
+  if (v === undefined || isSpec(v)) return undefined;
+  if (v === null || typeof v === "boolean" || typeof v === "number")
+    return String(v);
+  if (typeof v === "string")
+    return SENTINELS.has(v.trim()) ? undefined : escNix(v);
+  if (isLit(v)) {
+    const t = v._type === "literalExpression" ? v.text?.trim() : undefined;
+    return t && !SENTINELS.has(t) ? t : undefined;
   }
-
-  if (isSpecial(val)) return undefined;
-
-  if (isLiteral(val)) {
-    if (val._type === "literalExpression" && val.text) {
-      const trimmed = val.text.trim();
-      return SENTINEL_STRINGS.has(trimmed) ? undefined : trimmed;
+  if (Array.isArray(v)) {
+    const xs = v.map((x) => toNix(x, d + 1));
+    return xs.includes(undefined)
+      ? undefined
+      : wrap("[", "]", xs as string[], d);
+  }
+  if (typeof v === "object") {
+    const ls: string[] = [];
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+      const e = toNix(val, d + 1);
+      if (e === undefined) return undefined;
+      ls.push(`${IDENT.test(k) ? k : escNix(k)} = ${e};`);
     }
-    return undefined;
+    return wrap("{", "}", ls, d);
   }
-
-  if (Array.isArray(val)) {
-    if (val.length === 0) return "[]";
-    const items: string[] = [];
-    for (const item of val) {
-      const expr = toNixExpression(item, depth + 1);
-      if (expr === undefined) return undefined;
-      items.push(expr);
-    }
-    const joined = `[ ${items.join(" ")} ]`;
-    if (joined.length <= 72 || depth > 0) return joined;
-    return `[\n${items.map((item) => `  ${item}`).join("\n")}\n]`;
-  }
-
-  if (typeof val === "object") {
-    const entries = Object.entries(val as Record<string, unknown>);
-    if (entries.length === 0) return "{}";
-    const rendered: string[] = [];
-    for (const [k, v] of entries) {
-      const expr = toNixExpression(v, depth + 1);
-      if (expr === undefined) return undefined;
-      rendered.push(`${formatNixAttrKey(k)} = ${expr};`);
-    }
-    const inline = `{ ${rendered.join(" ")} }`;
-    if (inline.length <= 72 || depth > 0) return inline;
-    return `{\n${rendered.map((line) => `  ${line}`).join("\n")}\n}`;
-  }
-
   return undefined;
 }
 
-function formatDisplayValue(val: unknown): string | undefined {
-  if (val === undefined) return undefined;
-  if (val === null) return "null";
-  if (isSpecial(val)) {
-    if (val.kind === "derivation" && val.name) {
-      return `«derivation ${val.name}»`;
-    }
-    return SPECIAL_DISPLAY[val.kind];
+function fmtVal(v: unknown): string | undefined {
+  if (v === undefined) return undefined;
+  if (v === null || typeof v !== "object") return String(v);
+  if (isSpec(v))
+    return v.kind === "derivation" && v.name
+      ? `«derivation ${v.name}»`
+      : `«${v.kind}»`;
+  if (isLit(v)) {
+    if (!v.text) return undefined;
+    return v._type === "literalMD" ? cleanDescription(v.text) : v.text.trim();
   }
-  if (isLiteral(val)) {
-    if (!val.text) return undefined;
-    return val._type === "literalMD"
-      ? cleanDescription(val.text)
-      : val.text.trim();
-  }
-  if (typeof val === "boolean" || typeof val === "number") return String(val);
-  if (typeof val === "string") return val;
-
-  const nixExpr = toNixExpression(val);
-  if (nixExpr !== undefined) return nixExpr;
-
-  try {
-    return JSON.stringify(val);
-  } catch {
-    return undefined;
-  }
+  return toNix(v) ?? JSON.stringify(v);
 }
 
-function fallbackNixValueForType(typeStr: string): string {
-  const t = typeStr.toLowerCase();
+function fallbackVal(raw: string): string {
+  const t = raw.toLowerCase();
   if (t.startsWith("null or ")) return "null";
   if (t.includes("boolean")) return "true";
-  if (t.includes("port") || t.includes("integer") || t.includes("number")) {
-    return "0";
-  }
+  if (/port|integer|number/.test(t)) return "0";
   if (t.startsWith("list of ")) return "[]";
   if (t.startsWith("attribute set") || t.includes("submodule")) return "{}";
   if (t === "package") return "pkgs.hello";
-  if (t.includes("one of ")) {
-    const match = typeStr.match(/one of ("[^"]+")/);
-    if (match?.[1]) return match[1];
-  }
-  if (t.includes("path")) return "./.";
-  return '""';
-}
-
-function buildOptionSnippet(
-  name: string,
-  opt: NixOption,
-  typeStr: string,
-): string | undefined {
-  if (opt.readOnly) return undefined;
-
-  const pkgExpr =
-    typeStr === "package" &&
-    typeof opt.defaultText === "string" &&
-    /^pkgs\.[A-Za-z0-9_.-]+$/.test(opt.defaultText.trim())
-      ? opt.defaultText.trim()
-      : undefined;
-
-  const rhs =
-    toNixExpression(opt.example) ??
-    toNixExpression(opt.default) ??
-    (isLiteral(opt.defaultText) && opt.defaultText._type === "literalExpression"
-      ? toNixExpression(opt.defaultText)
-      : undefined) ??
-    pkgExpr ??
-    fallbackNixValueForType(typeStr);
-
-  return `${name} = ${rhs};`;
+  if (t.includes("one of ")) return raw.match(/one of ("[^"]+")/)?.[1] ?? '""';
+  return t.includes("path") ? "./." : '""';
 }
 
 export function cleanDescription(desc?: string): string {
   if (!desc) return "";
-
   return desc
     .replace(
       /<citerefentry>\s*<refentrytitle>(.*?)<\/refentrytitle>\s*<manvolnum>(.*?)<\/manvolnum>\s*<\/citerefentry>/gs,
       "`$1($2)`",
     )
     .replace(
-      /<link\s+xlink:href="([^"]+)"\s*>(.*?)<\/link>/gs,
-      (_m, url: string, text: string) =>
-        text.trim() ? `[${text.trim()}](${url})` : `<${url}>`,
+      /<(?:link\s+xlink:href|ulink\s+url)="([^"]+)"\s*>(.*?)<\/(?:link|ulink)>/gs,
+      (_, u: string, t: string) =>
+        t.trim() ? `[${t.trim()}](${u})` : `<${u}>`,
     )
     .replace(/<link\s+xlink:href="([^"]+)"\s*\/>/g, "<$1>")
-    .replace(
-      /<ulink\s+url="([^"]+)"\s*>(.*?)<\/ulink>/gs,
-      (_m, url: string, text: string) =>
-        text.trim() ? `[${text.trim()}](${url})` : `<${url}>`,
-    )
     .replace(/<(programlisting|screen)>(.*?)<\/\1>/gs, "\n```\n$2\n```\n")
     .replace(
       /<(literal|option|varname|filename|command|envar|package|function|replaceable)>(.*?)<\/\1>/gs,
@@ -307,304 +129,145 @@ export function cleanDescription(desc?: string): string {
     )
     .replace(/<emphasis\s+role="(?:strong|bold)">(.*?)<\/emphasis>/gs, "**$1**")
     .replace(/<emphasis>(.*?)<\/emphasis>/gs, "*$1*")
-    .replace(/<listitem>(.*?)<\/listitem>/gs, (_m, body: string) => {
-      const cleaned = body.replace(/<\/?para>/g, "").trim();
-      return `- ${cleaned}\n`;
-    })
+    .replace(
+      /<listitem>(.*?)<\/listitem>/gs,
+      (_, b: string) => `- ${b.replace(/<\/?para>/g, "").trim()}\n`,
+    )
     .replace(
       /<\/?(?:itemizedlist|orderedlist|note|warning|tip|important)>/g,
       "\n",
     )
-    .replace(/<para>(.*?)<\/para>/gs, "$1\n\n")
     .replace(/<\/?para>/g, "\n\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
 
-function toModuleOption(name: string, optionData: NixOption): ModuleOption {
-  const typeStr = optionData.type || "unknown";
-  const defaultText = formatDisplayValue(optionData.defaultText);
-  const rawDefault = formatDisplayValue(optionData.default);
-  const isSpecialDefault =
-    optionData.default !== undefined && isSpecial(optionData.default);
-  const resolvedDefault =
-    rawDefault !== undefined && (!isSpecialDefault || defaultText === undefined)
-      ? rawDefault
-      : defaultText;
-
+function toOpt(name: string, o: NixOpt) {
+  const type = o.type || "unknown";
+  const dt = fmtVal(o.defaultText);
+  const raw = fmtVal(o.default);
+  const def = raw !== undefined && (!isSpec(o.default) || !dt) ? raw : dt;
+  const s = typeof o.defaultText === "string" ? o.defaultText.trim() : "";
+  const pkg =
+    type === "package" && /^pkgs\.[A-Za-z0-9_.-]+$/.test(s) ? s : undefined;
+  const lit = isLit(o.defaultText) ? toNix(o.defaultText) : undefined;
+  const rhs =
+    toNix(o.example) ?? toNix(o.default) ?? lit ?? pkg ?? fallbackVal(type);
   return {
     name,
-    type: typeStr,
-    default: resolvedDefault,
-    defaultText:
-      defaultText !== undefined && defaultText !== resolvedDefault
-        ? defaultText
-        : undefined,
-    description: cleanDescription(optionData.description),
-    example: formatDisplayValue(optionData.example),
-    snippet: buildOptionSnippet(name, optionData, typeStr),
-    required: optionData.hasDefault === false ? true : undefined,
-    readOnly: optionData.readOnly || false,
-    declarations: optionData.declarations || [],
+    type,
+    default: def,
+    defaultText: dt !== def ? dt : undefined,
+    description: cleanDescription(o.description),
+    example: fmtVal(o.example),
+    snippet: o.readOnly ? undefined : `${name} = ${rhs};`,
+    required: o.hasDefault === false ? true : undefined,
+    readOnly: Boolean(o.readOnly),
+    declarations: o.declarations || [],
   };
 }
 
-// Group options by declaring module
-const moduleMap = new Map<string, ModuleOption[]>();
+const optMd = (o: Opt) =>
+  [
+    `### \`${o.name}\`\n\n- **Type:** ${o.type}`,
+    o.required && "- **Required**",
+    o.default !== undefined && `- **Default:** \`${o.default}\``,
+    o.defaultText !== undefined && `- **Default text:** ${o.defaultText}`,
+    o.readOnly && !o.required && "- **Read only**",
+    o.description && `- **Description:** ${o.description}`,
+    o.example !== undefined && `- **Example:** \`${o.example}\``,
+  ]
+    .filter(Boolean)
+    .join("\n");
 
-for (const modulePath of [...new Set(moduleInventory)].sort()) {
-  moduleMap.set(modulePath, []);
+const byName = (a: Opt, b: Opt) => a.name.localeCompare(b.name);
+const input = JSON.parse(readFileSync(inputPath, "utf-8")) as Input;
+const toIdx = ({ modulePath, category, name, options }: Doc) => ({
+  modulePath,
+  category,
+  name,
+  optionCount: options.length,
+  options: options.map((o) => ({
+    name: o.name,
+    type: o.type,
+    description: o.description.slice(0, 200),
+  })),
+});
+const index: ReturnType<typeof toIdx>[] = [];
+
+function writeMod(d: Doc) {
+  const base = join(outDir, d.modulePath);
+  mkdirSync(dirname(base), { recursive: true });
+  writeFileSync(`${base}.json`, JSON.stringify(d, null, 2));
+  const src = d.sourceLabel ?? `modules/${d.modulePath}.nix`;
+  const pre = `# ${d.title ?? d.modulePath}${d.intro ? `\n\n${d.intro}` : ""}`;
+  const body = d.options.map(optMd).join("\n\n");
+  writeFileSync(
+    `${base}.md`,
+    `${pre}\n\n**Category:** ${d.category} | **Source:** \`${src}\`\n\n## Options\n\n${body}\n`,
+  );
+  index.push(toIdx(d));
 }
 
-for (const [optionName, optionData] of Object.entries(rawOptions)) {
-  let targetModule: string | null = null;
-
-  for (const decl of optionData.declarations) {
-    const modPath = declarationToModulePath(decl);
-    if (modPath) {
-      targetModule = modPath;
-      break;
-    }
-  }
-
-  if (!targetModule) continue;
-
-  const option = toModuleOption(optionName, optionData);
-  const bucket = moduleMap.get(targetModule);
-  if (bucket) {
-    bucket.push(option);
-  } else {
-    moduleMap.set(targetModule, [option]);
-  }
+const modMap = new Map<string, Opt[]>(
+  [...new Set(input.moduleInventory)].sort().map((m) => [m, []]),
+);
+const declRe =
+  /^modules\/(chips|shared|nixos|nix-darwin|home-manager)\/(.+)\.nix$/;
+for (const [k, v] of Object.entries(input.options)) {
+  const m = v.declarations.map((d) => d.match(declRe)).find(Boolean);
+  if (!m) continue;
+  const p = `${m[1]}/${m[2]}`;
+  const b = modMap.get(p) ?? [];
+  b.push(toOpt(k, v));
+  modMap.set(p, b);
 }
-
-for (const options of moduleMap.values()) {
-  options.sort((a, b) => a.name.localeCompare(b.name));
-}
-
-const indexEntries: IndexEntry[] = [];
-
-function writeModuleFiles(
-  mod: ModuleData,
-  options?: { sourceLabel?: string; intro?: string; title?: string },
-) {
-  const jsonPath = join(outputDir, `${mod.modulePath}.json`);
-  mkdirSync(dirname(jsonPath), { recursive: true });
-  writeFileSync(jsonPath, JSON.stringify(mod, null, 2));
-
-  const mdPath = join(outputDir, `${mod.modulePath}.md`);
-  writeFileSync(mdPath, generateMarkdown(mod, options));
-
-  indexEntries.push({
-    modulePath: mod.modulePath,
-    category: mod.category,
-    name: mod.name,
-    optionCount: mod.options.length,
-    options: mod.options.map((o) => ({
-      name: o.name,
-      type: o.type,
-      description: o.description.slice(0, 200),
-    })),
-  });
-}
-
-for (const [modulePath, options] of moduleMap.entries()) {
-  writeModuleFiles({
+for (const [modulePath, opts] of modMap) {
+  const p = modulePath.split("/");
+  const category = p[0] === "chips" && p.length >= 2 ? `chips/${p[1]}` : p[0];
+  writeMod({
     modulePath,
-    category: extractCategory(modulePath),
-    name: extractModuleName(modulePath),
-    options,
+    category,
+    name: p.at(-1) ?? modulePath,
+    options: opts.sort(byName),
   });
 }
 
-// Generate lib/mkFlake
-const resolvedMkFlakePath =
-  mkFlakeOptionsPath ?? join(outputDir, "lib/mkFlake.json");
-if (existsSync(resolvedMkFlakePath)) {
-  const mkFlakeRaw = JSON.parse(readFileSync(resolvedMkFlakePath, "utf-8")) as
-    | ModuleData
-    | Record<string, NixOption>;
-
-  let mkFlakeOptions: ModuleOption[];
-  if ("options" in mkFlakeRaw && Array.isArray(mkFlakeRaw.options)) {
-    mkFlakeOptions = mkFlakeRaw.options;
-  } else {
-    mkFlakeOptions = Object.entries(mkFlakeRaw as Record<string, NixOption>)
-      .map(([name, info]) => toModuleOption(name, info))
-      .sort((a, b) => {
-        const aReq = Boolean(a.required);
-        const bReq = Boolean(b.required);
-        if (aReq !== bReq) return aReq ? -1 : 1;
-        return a.name.localeCompare(b.name);
-      });
-  }
-
-  writeModuleFiles(
-    {
-      modulePath: "lib/mkFlake",
-      category: "lib",
-      name: "mkFlake",
-      options: mkFlakeOptions,
-    },
-    {
-      title: "lib.mkFlake",
-      sourceLabel: "lib/flakeOptions.nix",
-      intro:
-        "The `lib.mkFlake` function is the main entry point for nix-chips. It takes constructor context and typed configuration for your project's flake outputs.",
-    },
+const mkOpts = Object.entries(input.mkFlake)
+  .map(([n, o]) => toOpt(n, o))
+  .sort(
+    (a, b) =>
+      Number(Boolean(b.required)) - Number(Boolean(a.required)) || byName(a, b),
   );
+writeMod({
+  modulePath: "lib/mkFlake",
+  category: "lib",
+  name: "mkFlake",
+  title: "lib.mkFlake",
+  sourceLabel: "lib/flakeOptions.nix",
+  intro:
+    "The `lib.mkFlake` function is the main entry point for nix-chips. It takes constructor context and typed configuration for your project's flake outputs.",
+  options: mkOpts,
+});
+for (const d of input.specialDocs) {
+  const options = d.options
+    .map((e) => ({ ...e, description: cleanDescription(e.description) }))
+    .sort(byName);
+  writeMod({ ...d, options });
 }
 
-// Generate lib/traefik
-if (libTraefikPath && existsSync(libTraefikPath)) {
-  const entries: SpecialEntry[] = JSON.parse(
-    readFileSync(libTraefikPath, "utf-8"),
-  );
-  const options: ModuleOption[] = entries
-    .map((e) => ({
-      name: e.name,
-      type: e.type,
-      description: cleanDescription(e.description),
-      example: e.example,
-      snippet: e.snippet,
-      readOnly: e.readOnly ?? true,
-      declarations: e.declarations,
-    }))
-    .sort((a, b) => a.name.localeCompare(b.name));
-
-  writeModuleFiles(
-    {
-      modulePath: "lib/traefik",
-      category: "lib",
-      name: "traefik",
-      options,
-    },
-    {
-      title: "lib.traefik",
-      sourceLabel: "lib/traefik.nix",
-      intro:
-        "Traefik routing helper functions exported on `chips.lib.traefik`.",
-    },
-  );
-}
-
-// Generate apps
-if (appsPath && existsSync(appsPath)) {
-  const entries: SpecialEntry[] = JSON.parse(readFileSync(appsPath, "utf-8"));
-  const options: ModuleOption[] = entries
-    .map((e) => ({
-      name: e.name,
-      type: e.type,
-      description: cleanDescription(e.description),
-      example: e.example,
-      snippet: e.snippet,
-      readOnly: e.readOnly ?? true,
-      declarations: e.declarations,
-    }))
-    .sort((a, b) => a.name.localeCompare(b.name));
-
-  writeModuleFiles(
-    {
-      modulePath: "apps",
-      category: "apps",
-      name: "apps",
-      options,
-    },
-    {
-      title: "apps",
-      sourceLabel: "apps/*.nix",
-      intro:
-        "Runnable flake apps provided by nix-chips via `nix run github:jasonrm/nix-chips#<app>`.",
-    },
-  );
-}
-
-indexEntries.sort((a, b) => a.modulePath.localeCompare(b.modulePath));
-
+index.sort((a, b) => a.modulePath.localeCompare(b.modulePath));
+writeFileSync(join(outDir, "_index.json"), JSON.stringify(index, null, 2));
+const cats = [...new Set(index.map((e) => e.category))];
+const catMd = (c: string) =>
+  `## ${c}\n\n${index
+    .filter((m) => m.category === c)
+    .map((m) => `- [${m.name}](${m.modulePath}.md) (${m.optionCount} options)`)
+    .join("\n")}`;
+const head =
+  "# nix-chips Module Reference\n\nAuto-generated documentation for all nix-chips modules.\n\n";
 writeFileSync(
-  join(outputDir, "_index.json"),
-  JSON.stringify(indexEntries, null, 2),
+  join(outDir, "_index.md"),
+  `${head}${cats.map(catMd).join("\n\n")}\n`,
 );
-writeFileSync(
-  join(outputDir, "_index.md"),
-  generateIndexMarkdown(indexEntries),
-);
-
-console.log(`Generated ${indexEntries.length} module docs`);
-
-function generateMarkdown(
-  mod: ModuleData,
-  opts?: { sourceLabel?: string; intro?: string; title?: string },
-): string {
-  const lines: string[] = [];
-  lines.push(`# ${opts?.title ?? mod.modulePath}`);
-  lines.push("");
-  if (opts?.intro) {
-    lines.push(opts.intro);
-    lines.push("");
-  }
-  lines.push(
-    `**Category:** ${mod.category} | **Source:** \`${opts?.sourceLabel ?? `modules/${mod.modulePath}.nix`}\``,
-  );
-  lines.push("");
-  lines.push("## Options");
-  lines.push("");
-
-  for (const opt of mod.options) {
-    lines.push(`### \`${opt.name}\``);
-    lines.push("");
-    lines.push(`- **Type:** ${opt.type}`);
-    if (opt.required) {
-      lines.push("- **Required**");
-    }
-    if (opt.default !== undefined) {
-      lines.push(`- **Default:** \`${opt.default}\``);
-    }
-    if (opt.defaultText !== undefined) {
-      lines.push(`- **Default text:** ${opt.defaultText}`);
-    }
-    if (opt.readOnly && !opt.required) {
-      lines.push("- **Read only**");
-    }
-    if (opt.description) {
-      lines.push(`- **Description:** ${opt.description}`);
-    }
-    if (opt.example !== undefined) {
-      lines.push(`- **Example:** \`${opt.example}\``);
-    }
-    lines.push("");
-  }
-
-  return lines.join("\n");
-}
-
-function generateIndexMarkdown(entries: IndexEntry[]): string {
-  const lines: string[] = [];
-  lines.push("# nix-chips Module Reference");
-  lines.push("");
-  lines.push("Auto-generated documentation for all nix-chips modules.");
-  lines.push("");
-
-  const categories = new Map<string, IndexEntry[]>();
-  for (const entry of entries) {
-    const existing = categories.get(entry.category);
-    if (existing) {
-      existing.push(entry);
-    } else {
-      categories.set(entry.category, [entry]);
-    }
-  }
-
-  for (const [category, mods] of categories.entries()) {
-    lines.push(`## ${category}`);
-    lines.push("");
-    for (const mod of mods) {
-      lines.push(
-        `- [${mod.name}](${mod.modulePath}.md) (${mod.optionCount} options)`,
-      );
-    }
-    lines.push("");
-  }
-
-  return lines.join("\n");
-}
+console.log(`Generated ${index.length} module docs`);

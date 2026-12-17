@@ -4,37 +4,19 @@
   config,
   ...
 }: let
-  inherit
-    (lib)
-    getExe
-    mkEnableOption
-    mkIf
-    mkOption
-    mkPackageOption
-    types
-    ;
-
+  inherit (import ./_helpers.nix lib) opt;
   cfg = config.services.memcached;
 in {
-  options = {
-    services.memcached = {
-      enable = mkEnableOption "enable memcached";
-      package = mkPackageOption pkgs "memcached" {};
-      host = mkOption {
-        type = types.str;
-        default = config.project.address;
-      };
-      port = mkOption {
-        type = types.port;
-        default = config.ports.memcached;
-      };
-    };
+  options.services.memcached = with lib.types; {
+    enable = lib.mkEnableOption "memcached";
+    package = lib.mkPackageOption pkgs "memcached" {};
+    host = opt str config.project.address;
+    port = opt port config.ports.memcached;
   };
-
-  config = mkIf cfg.enable {
+  config = lib.mkIf cfg.enable {
     services.managed.memcached = {
       enable = true;
-      command = "${getExe cfg.package} -l ${cfg.host} -p ${toString cfg.port}";
+      command = "${lib.getExe cfg.package} -l ${cfg.host} -p ${toString cfg.port}";
       ports.memcached = cfg.port;
       readiness.tcp = "${cfg.host}:${toString cfg.port}";
       runtimeEnv = {

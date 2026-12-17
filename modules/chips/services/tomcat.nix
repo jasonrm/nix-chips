@@ -4,332 +4,86 @@
   config,
   ...
 }: let
-  inherit
-    (lib)
-    concatMapStringsSep
-    concatStrings
-    concatStringsSep
-    escapeShellArg
-    literalExpression
-    mkEnableOption
-    mkIf
-    mkOption
-    optional
-    optionalAttrs
-    optionalString
-    replaceStrings
-    types
-    ;
-
+  inherit (import ./_helpers.nix lib) dirs0755 ifThen opt;
+  inherit (lib) concatMapStringsSep concatStringsSep escapeShellArg escapeShellArgs optional optionalString replaceStrings;
   cfg = config.services.tomcat;
   tomcat = cfg.package;
   sed = "${pkgs.gnused}/bin/sed";
-
-  toList = value:
-    if builtins.isList value
-    then value
-    else if value == ""
-    then []
-    else [value];
+  toList = v: ifThen (builtins.isList v) v (ifThen (v == "") [] [v]);
+  hostXml = concatMapStringsSep "\n" (vh: "<Host name=\"${vh.name}\" appBase=\"virtualhosts/${vh.name}/webapps\" unpackWARs=\"true\" autoDeploy=\"true\" xmlValidation=\"false\" xmlNamespaceAware=\"false\">\n${concatMapStringsSep "\n" (a: "  <Alias>${a}</Alias>") vh.aliases}${optionalString cfg.logPerVirtualHost "\n  <Valve className=\"org.apache.catalina.valves.AccessLogValve\" directory=\"logs/${vh.name}\" prefix=\"${vh.name}_access_log.\" pattern=\"combined\" resolveHosts=\"false\"/>"}\n</Host>") cfg.virtualHosts;
 
   tomcatExec = pkgs.writeShellScriptBin "tomcat-exec" ''
     set -euo pipefail
     export JAVA_OPTS=${escapeShellArg (concatStringsSep " " (toList cfg.javaOpts ++ optional cfg.preferIPv4Stack "-Djava.net.preferIPv4Stack=true"))}
     export CATALINA_OPTS=${escapeShellArg (concatStringsSep " " (toList cfg.catalinaOpts))}
-
-    ${concatStringsSep "\n" (
-      map (file: ''
-        if [ -f ${escapeShellArg file} ]; then
-          echo "Importing vars from ${file}"
-          set -o allexport
-          source ${escapeShellArg file}
-          set +o allexport
+    ${concatMapStringsSep "\n" (f: ''[ -f ${escapeShellArg f} ] && { set -a; source ${escapeShellArg f}; set +a; }'') cfg.extraEnvironmentFiles}
+    d=${escapeShellArg cfg.dataDir}
+    mkdir -p "$d"/{conf,virtualhosts,logs,temp,lib,shared/lib,webapps,work}
+    ln -sfn ${tomcat}/bin "$d/bin"
+    for f in ${tomcat}/conf/*; do b="$(basename "$f")"; [ "$b" = catalina.properties ] || [ "$b" = server.xml ] || ln -sfn "$f" "$d/conf/$b"; done
+    ${sed} -e 's|''${catalina.home}|''${catalina.base}|g' -e 's|shared.loader=|shared.loader=''${catalina.base}/shared/lib/*.jar|' ${tomcat}/conf/catalina.properties > "$d/conf/catalina.properties"
+    ${ifThen (cfg.serverXml != "")
+      ''cp -f ${pkgs.writeText "server.xml" cfg.serverXml} "$d/conf/server.xml"''
+      ''        ${ifThen (hostXml != "") ''${sed} -e "/<Engine name=\"Catalina\" defaultHost=\"localhost\">/a\\"${escapeShellArg (replaceStrings ["\n"] ["\\\n"] hostXml)} ${tomcat}/conf/server.xml > "$d/conf/server.xml"'' ''cp -f ${tomcat}/conf/server.xml "$d/conf/server.xml" && chmod u+w "$d/conf/server.xml"''}
+                ${sed} -i -e "s/port=\"8080\"/port=\"${toString cfg.port}\" address=\"${cfg.bindAddress}\"/g" -e "s/port=\"8005\"/port=\"${toString cfg.shutdownPort}\"/g" -e "s/redirectPort=\"8443\"/redirectPort=\"${toString cfg.redirectPort}\"/g" "$d/conf/server.xml"''}
+    link_items() {
+      local sub="$1" dst="$2" host="$3"; shift 3; mkdir -p "$dst"
+      for i in "$@"; do
+        if [ -f "$i" ]; then ln -sfn "$i" "$dst/$(basename "$i")"
+        elif [ -d "$i/$sub" ]; then
+          for j in "$i/$sub"/*; do if [ -e "$j" ]; then ln -sfn "$j" "$dst/$(basename "$j")"; fi; done
+          if [ -n "$host" ] && [ -d "$i/conf/Catalina" ]; then mkdir -p "$d/conf/Catalina/$host"; for j in "$i/conf/Catalina"/*; do if [ -e "$j" ]; then ln -sfn "$j" "$d/conf/Catalina/$host/$(basename "$j")"; fi; done; fi
         fi
-      '')
-      cfg.extraEnvironmentFiles
-    )}
-
-    mkdir -p \
-      ${escapeShellArg cfg.dataDir}/{conf,virtualhosts,logs,temp,lib,shared/lib,webapps,work}
-
-    ln -sfn ${tomcat}/bin ${escapeShellArg cfg.dataDir}/bin
-
-    for i in $(ls ${tomcat}/conf | ${pkgs.gnugrep}/bin/grep -v catalina.properties | ${pkgs.gnugrep}/bin/grep -v server.xml); do
-      ln -sfn "${tomcat}/conf/$i" "${cfg.dataDir}/conf/$(basename "$i")"
-    done
-
-    ${sed} -e 's|''${catalina.home}|''${catalina.base}|g' \
-      -e 's|shared.loader=|shared.loader=''${catalina.base}/shared/lib/*.jar|' \
-      ${tomcat}/conf/catalina.properties > ${escapeShellArg cfg.dataDir}/conf/catalina.properties
-
-    ${
-      if cfg.serverXml != ""
-      then ''
-        cp -f ${pkgs.writeTextDir "server.xml" cfg.serverXml}/server.xml ${escapeShellArg cfg.dataDir}/conf/server.xml
-      ''
-      else let
-        hostElementForVirtualHost = virtualHost:
-          ''
-            <Host name="${virtualHost.name}" appBase="virtualhosts/${virtualHost.name}/webapps"
-                  unpackWARs="true" autoDeploy="true" xmlValidation="false" xmlNamespaceAware="false">
-          ''
-          + concatStrings (innerElementsForVirtualHost virtualHost)
-          + ''
-            </Host>
-          '';
-        innerElementsForVirtualHost = virtualHost:
-          (map (alias: ''
-              <Alias>${alias}</Alias>
-            '')
-            virtualHost.aliases)
-          ++ (optional cfg.logPerVirtualHost ''
-            <Valve className="org.apache.catalina.valves.AccessLogValve" directory="logs/${virtualHost.name}"
-                   prefix="${virtualHost.name}_access_log." pattern="combined" resolveHosts="false"/>
-          '');
-        hostElementsString = concatMapStringsSep "\n" hostElementForVirtualHost cfg.virtualHosts;
-        hostElementsSedString = replaceStrings ["\n"] ["\\\n"] hostElementsString;
-      in ''
-        ${optionalString (hostElementsString != "") ''
-          ${sed} -e "/<Engine name=\"Catalina\" defaultHost=\"localhost\">/a\\"${escapeShellArg hostElementsSedString} \
-                ${tomcat}/conf/server.xml > ${escapeShellArg cfg.dataDir}/conf/server.xml
-        ''}
-        ${optionalString (hostElementsString == "") ''
-          cp -f ${tomcat}/conf/server.xml ${escapeShellArg cfg.dataDir}/conf/server.xml
-          chmod u+w ${escapeShellArg cfg.dataDir}/conf/server.xml
-        ''}
-        ${sed} -i \
-          -e "s/port=\"8080\"/port=\"${toString cfg.port}\" address=\"${cfg.bindAddress}\"/g" \
-          -e "s/port=\"8005\"/port=\"${toString cfg.shutdownPort}\"/g" \
-          -e "s/redirectPort=\"8443\"/redirectPort=\"${toString cfg.redirectPort}\"/g" \
-          ${escapeShellArg cfg.dataDir}/conf/server.xml
-      ''
+      done
     }
-
-    for i in ${tomcat} ${concatStringsSep " " (map escapeShellArg cfg.commonLibs)}; do
-      if [ -f "$i" ]; then
-        ln -sfn "$i" "${cfg.dataDir}/lib/$(basename "$i")"
-      elif [ -d "$i/lib" ]; then
-        for j in "$i"/lib/*; do
-          [ -e "$j" ] || continue
-          ln -sfn "$j" "${cfg.dataDir}/lib/$(basename "$j")"
-        done
-      fi
-    done
-
-    for i in ${concatStringsSep " " (map escapeShellArg cfg.sharedLibs)}; do
-      if [ -f "$i" ]; then
-        ln -sfn "$i" "${cfg.dataDir}/shared/lib/$(basename "$i")"
-      elif [ -d "$i/shared/lib" ]; then
-        for j in "$i"/shared/lib/*; do
-          [ -e "$j" ] || continue
-          ln -sfn "$j" "${cfg.dataDir}/shared/lib/$(basename "$j")"
-        done
-      fi
-    done
-
-    for i in ${concatStringsSep " " (map toString cfg.webapps)}; do
-      if [ -f "$i" ]; then
-        ln -sfn "$i" "${cfg.dataDir}/webapps/$(basename "$i")"
-      elif [ -d "$i/webapps" ]; then
-        for j in "$i"/webapps/*; do
-          [ -e "$j" ] || continue
-          ln -sfn "$j" "${cfg.dataDir}/webapps/$(basename "$j")"
-        done
-        if [ -d "$i/conf/Catalina" ]; then
-          mkdir -p ${escapeShellArg cfg.dataDir}/conf/Catalina/localhost
-          for j in "$i"/conf/Catalina/*; do
-            [ -e "$j" ] || continue
-            ln -sfn "$j" "${cfg.dataDir}/conf/Catalina/localhost/$(basename "$j")"
-          done
-        fi
-      fi
-    done
-
-    ${concatStringsSep "\n" (
-      map (virtualHost: ''
-        mkdir -p ${escapeShellArg "${cfg.dataDir}/virtualhosts/${virtualHost.name}/webapps"}
-        for i in ${concatStringsSep " " (map toString virtualHost.webapps)}; do
-          if [ -f "$i" ]; then
-            ln -sfn "$i" "${cfg.dataDir}/virtualhosts/${virtualHost.name}/webapps/$(basename "$i")"
-          elif [ -d "$i/webapps" ]; then
-            for j in "$i"/webapps/*; do
-              [ -e "$j" ] || continue
-              ln -sfn "$j" "${cfg.dataDir}/virtualhosts/${virtualHost.name}/webapps/$(basename "$j")"
-            done
-            if [ -d "$i/conf/Catalina" ]; then
-              mkdir -p ${escapeShellArg "${cfg.dataDir}/conf/Catalina/${virtualHost.name}"}
-              for j in "$i"/conf/Catalina/*; do
-                [ -e "$j" ] || continue
-                ln -sfn "$j" "${cfg.dataDir}/conf/Catalina/${virtualHost.name}/$(basename "$j")"
-              done
-            fi
-          fi
-        done
-      '')
-      cfg.virtualHosts
-    )}
-
-    exec ${tomcat}/bin/catalina.sh ${
-      if cfg.enableDebug
-      then "jpda run"
-      else "run"
-    }
+    link_items lib "$d/lib" "" ${tomcat} ${escapeShellArgs cfg.commonLibs}
+    link_items shared/lib "$d/shared/lib" "" ${escapeShellArgs cfg.sharedLibs}
+    link_items webapps "$d/webapps" localhost ${escapeShellArgs (map toString cfg.webapps)}
+    ${concatMapStringsSep "\n" (vh: ''link_items webapps "$d/virtualhosts/${vh.name}/webapps" ${escapeShellArg vh.name} ${escapeShellArgs (map toString vh.webapps)}'') cfg.virtualHosts}
+    exec ${tomcat}/bin/catalina.sh ${ifThen cfg.enableDebug "jpda run" "run"}
   '';
 in {
-  options = with types; {
-    services.tomcat = {
-      enable = mkEnableOption "enable tomcat";
-
-      enableDebug = mkEnableOption "enable jpda debugging";
-
-      package = mkOption {
-        type = package;
-        default = pkgs.tomcat10;
-        description = "Tomcat package to run.";
-      };
-
-      jdk = mkOption {
-        type = package;
-        default = pkgs.jdk;
-      };
-
-      commonLibs = mkOption {
-        type = listOf str;
-        default = [];
-        description = "JAR files or directories shared by web applications and the servlet container.";
-      };
-
-      sharedLibs = mkOption {
-        type = listOf str;
-        default = [];
-        description = "JAR files or directories shared by web applications.";
-      };
-
-      runDir = mkOption {
-        type = str;
-        default = "${config.dir.data}/tomcat/run";
-      };
-
-      logDir = mkOption {
-        type = str;
-        default = "${config.dir.data}/tomcat/log";
-      };
-
-      dataDir = mkOption {
-        type = str;
-        default = "${config.dir.data}/tomcat/data";
-      };
-
-      logPerVirtualHost = mkOption {
-        type = bool;
-        default = false;
-        description = "Whether to enable logging per virtual host.";
-      };
-
-      serverXml = mkOption {
-        type = lines;
-        default = "";
-        description = "Verbatim server.xml configuration (mutually exclusive with virtualHosts).";
-      };
-
-      javaOpts = mkOption {
-        type = either (listOf str) str;
-        default = "";
-        description = "Parameters passed to the JVM via JAVA_OPTS.";
-      };
-
-      catalinaOpts = mkOption {
-        type = either (listOf str) str;
-        default = "";
-        description = "Parameters passed to Catalina via CATALINA_OPTS.";
-      };
-
-      preferIPv4Stack = mkOption {
-        type = bool;
-        default = true;
-        description = "Whether to pass -Djava.net.preferIPv4Stack=true to the JVM.";
-      };
-
-      extraEnvironment = mkOption {
-        type = listOf str;
-        default = [];
-        example = ["ENVIRONMENT=production"];
-        description = "Environment variables passed to the tomcat process.";
-      };
-
-      extraEnvironmentFiles = mkOption {
-        type = listOf str;
-        default = [];
-        description = "Files with environment variables sourced before starting tomcat.";
-      };
-
-      webapps = mkOption {
-        type = listOf path;
-        default = [tomcat.webapps];
-        defaultText = literalExpression "[ config.services.tomcat.package.webapps ]";
-        description = "WAR files or directories deployed on Tomcat.";
-      };
-
-      virtualHosts = mkOption {
-        type = listOf (submodule {
-          options = {
-            name = mkOption {
-              type = str;
-              description = "Name of the virtual host.";
-            };
-            aliases = mkOption {
-              type = listOf str;
-              default = [];
-            };
-            webapps = mkOption {
-              type = listOf path;
-              default = [];
-            };
-          };
-        });
-        default = [];
-      };
-
-      bindAddress = mkOption {
-        type = str;
-        default = config.project.address;
-      };
-
-      port = mkOption {
-        type = port;
-        default = config.ports.tomcat;
-      };
-
-      shutdownPort = mkOption {
-        type = int;
-        default = 8005;
-        description = "Tomcat shutdown port (-1 disables the shutdown port).";
-      };
-
-      redirectPort = mkOption {
-        type = port;
-        default = config.ports.https;
-        description = "Redirect port rewritten on HTTP connectors in server.xml.";
-      };
+  options.services.tomcat = with lib.types; {
+    enable = lib.mkEnableOption "tomcat";
+    enableDebug = lib.mkEnableOption "jpda debugging";
+    package = opt package pkgs.tomcat10;
+    jdk = opt package pkgs.jdk;
+    commonLibs = opt (listOf str) [];
+    sharedLibs = opt (listOf str) [];
+    runDir = opt str "${config.dir.data}/tomcat/run";
+    logDir = opt str "${config.dir.data}/tomcat/log";
+    dataDir = opt str "${config.dir.data}/tomcat/data";
+    logPerVirtualHost = opt bool false;
+    serverXml = opt lines "";
+    javaOpts = opt (either (listOf str) str) "";
+    catalinaOpts = opt (either (listOf str) str) "";
+    preferIPv4Stack = opt bool true;
+    extraEnvironment = opt (listOf str) [];
+    extraEnvironmentFiles = opt (listOf str) [];
+    webapps = lib.mkOption {
+      type = listOf path;
+      default = [tomcat.webapps];
+      defaultText = lib.literalExpression "[ config.services.tomcat.package.webapps ]";
     };
+    virtualHosts = opt (listOf (submodule {
+      options = {
+        name = lib.mkOption {type = str;};
+        aliases = opt (listOf str) [];
+        webapps = opt (listOf path) [];
+      };
+    })) [];
+    bindAddress = opt str config.project.address;
+    port = opt port config.ports.tomcat;
+    shutdownPort = opt int 8005;
+    redirectPort = opt port config.ports.https;
   };
 
-  config = mkIf cfg.enable {
+  config = lib.mkIf cfg.enable {
     services.managed.tomcat = {
       enable = true;
       command = "${tomcatExec}/bin/tomcat-exec";
-      dirs = {
-        ${cfg.runDir}.mode = "0755";
-        ${cfg.logDir}.mode = "0755";
-        ${cfg.dataDir}.mode = "0755";
-      };
-      ports =
-        {
-          http = cfg.port;
-        }
-        // optionalAttrs (cfg.shutdownPort > 0) {
-          shutdown = cfg.shutdownPort;
-        };
+      dirs = dirs0755 [cfg.runDir cfg.logDir cfg.dataDir];
+      ports = {http = cfg.port;} // lib.optionalAttrs (cfg.shutdownPort > 0) {shutdown = cfg.shutdownPort;};
       readiness.tcp = "${cfg.bindAddress}:${toString cfg.port}";
       routes = [
         {
@@ -337,13 +91,7 @@ in {
           port = "http";
         }
       ];
-      supervisord.environment =
-        [
-          "CATALINA_BASE=${cfg.dataDir}"
-          "CATALINA_PID=${cfg.runDir}/tomcat.pid"
-          "JAVA_HOME=${cfg.jdk}"
-        ]
-        ++ cfg.extraEnvironment;
+      supervisord.environment = ["CATALINA_BASE=${cfg.dataDir}" "CATALINA_PID=${cfg.runDir}/tomcat.pid" "JAVA_HOME=${cfg.jdk}"] ++ cfg.extraEnvironment;
     };
   };
 }

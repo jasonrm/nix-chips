@@ -4,205 +4,88 @@
   config,
   ...
 }: let
-  inherit
-    (lib)
-    filterAttrs
-    getExe
-    mapAttrs
-    mkEnableOption
-    mkIf
-    mkMerge
-    mkOption
-    mkPackageOption
-    optionalAttrs
-    optionalString
-    types
-    ;
-  inherit (pkgs) writeText;
-
+  inherit (import ./_helpers.nix lib) opt;
   cfg = config.services.traefik;
-
-  innerConfig = {
-    http = filterAttrs (_: v: v != {}) {
-      inherit (cfg) middlewares services;
-      routers =
-        {
-          traefik = {
-            entryPoints = ["traefik"];
-            service = "api@internal";
-            rule = "PathPrefix(`/`)";
-          };
-        }
-        // cfg.routers;
-    };
-  };
-
-  staticConfDir = pkgs.writeTextFile {
+  staticDir = pkgs.writeTextFile {
     name = "traefik-conf";
     destination = "/static.yaml";
-    text = builtins.toJSON innerConfig;
-  };
-
-  activeEntryPoints =
-    {
-      inherit (cfg.entryPoints) http traefik;
-    }
-    // optionalAttrs cfg.enableHttps {
-      inherit (cfg.entryPoints) https;
-    };
-
-  serverConfig = filterAttrs (_: v: v != {}) {
-    inherit (cfg) certificatesResolvers;
-
-    entryPoints =
-      mapAttrs (
-        _: v:
-          filterAttrs (_: val: val != {}) {
-            http = v.http or {};
-            address = "${config.project.address}:${toString v.port}";
+    text = builtins.toJSON {
+      http = lib.filterAttrs (_: v: v != {}) {
+        inherit (cfg) middlewares services;
+        routers =
+          {
+            traefik = {
+              entryPoints = ["traefik"];
+              service = "api@internal";
+              rule = "PathPrefix(`/`)";
+            };
           }
-      )
-      activeEntryPoints;
-
-    api = {
-      dashboard = true;
-    };
-
-    log = {
-      level = cfg.logLevel;
-    };
-
-    providers.file = {
-      filename = "${staticConfDir}/static.yaml";
+          // cfg.routers;
+      };
     };
   };
-
-  traefikConf = writeText "traefik.yaml" (builtins.toJSON serverConfig);
-
-  traefikExec = pkgs.writeShellScriptBin "traefik-exec" ''
-    ${optionalString (cfg.environmentFile != null && cfg.environmentFile != "") ''
-      if [ -f ${lib.escapeShellArg cfg.environmentFile} ]; then
-        set -o allexport
-        source ${lib.escapeShellArg cfg.environmentFile}
-        set +o allexport
-      fi
-    ''}
-    exec ${getExe cfg.package} --configfile=${traefikConf}
+  eps = {inherit (cfg.entryPoints) http traefik;} // lib.optionalAttrs cfg.enableHttps {inherit (cfg.entryPoints) https;};
+  conf = pkgs.writeText "traefik.yaml" (builtins.toJSON (lib.filterAttrs (_: v: v != {}) {
+    inherit (cfg) certificatesResolvers;
+    entryPoints = lib.mapAttrs (_: v:
+      lib.filterAttrs (_: x: x != {}) {
+        http = v.http or {};
+        address = "${config.project.address}:${toString v.port}";
+      })
+    eps;
+    api.dashboard = true;
+    log.level = cfg.logLevel;
+    providers.file.filename = "${staticDir}/static.yaml";
+  }));
+  execBin = pkgs.writeShellScriptBin "traefik-exec" ''
+    ${lib.optionalString (cfg.environmentFile != null && cfg.environmentFile != "") ''[ -f ${lib.escapeShellArg cfg.environmentFile} ] && { set -a; source ${lib.escapeShellArg cfg.environmentFile}; set +a; }''}
+    exec ${lib.getExe cfg.package} --configfile=${conf}
   '';
-
-  traefik-debug = pkgs.writeShellScriptBin "traefik-debug" ''
-    echo "traefik config: ${traefikConf}"
-    cat ${traefikConf}
-    echo "traefik static config: ${staticConfDir}/static.yaml"
-    cat ${staticConfDir}/static.yaml
-  '';
+  alloc = n: port: {
+    ${n} = {
+      inherit port;
+      host = config.project.address;
+      owner = "services.traefik";
+    };
+  };
 in {
-  options = with types; {
-    services.traefik = {
-      enable = mkEnableOption "enable traefik";
-      package = mkPackageOption pkgs "traefik" {};
-      enableHttps = mkEnableOption "enable HTTPS entry point";
-      debug = mkEnableOption "debug";
-      logLevel = mkOption {
-        type = str;
-        default = "error";
-      };
-      environment = mkOption {
-        type = listOf str;
-        default = [];
-      };
-      environmentFile = mkOption {
-        type = nullOr str;
-        default = null;
-      };
-      domains = mkOption {
-        type = listOf str;
-        default = ["localhost"];
-      };
-      certificatesResolvers = mkOption {
-        type = attrs;
-        default = {};
-      };
-      middlewares = mkOption {
-        type = attrs;
-        default = {};
-      };
-      routers = mkOption {
-        type = attrs;
-        default = {};
-      };
-      services = mkOption {
-        type = attrs;
-        default = {};
-      };
-      entryPoints = {
-        http = {
-          port = mkOption {
-            type = port;
-            default = config.ports.http;
-          };
-        };
-        traefik = {
-          port = mkOption {
-            type = port;
-            default = config.ports.traefik;
-          };
-        };
-        https = {
-          port = mkOption {
-            type = port;
-            default = config.ports.https;
-          };
-          http = mkOption {
-            type = attrs;
-            default = {};
-          };
-        };
+  options.services.traefik = with lib.types; {
+    enable = lib.mkEnableOption "traefik";
+    package = lib.mkPackageOption pkgs "traefik" {};
+    enableHttps = lib.mkEnableOption "HTTPS entry point";
+    debug = lib.mkEnableOption "debug";
+    logLevel = opt str "error";
+    environment = opt (listOf str) [];
+    environmentFile = opt (nullOr str) null;
+    domains = opt (listOf str) ["localhost"];
+    certificatesResolvers = opt attrs {};
+    middlewares = opt attrs {};
+    routers = opt attrs {};
+    services = opt attrs {};
+    entryPoints = {
+      http.port = opt port config.ports.http;
+      traefik.port = opt port config.ports.traefik;
+      https = {
+        port = opt port config.ports.https;
+        http = opt attrs {};
       };
     };
   };
 
-  config = mkMerge [
-    (mkIf cfg.enable {
-      ports.allocations =
-        {
-          traefik-http = {
-            port = cfg.entryPoints.http.port;
-            host = config.project.address;
-            owner = "services.traefik";
-          };
-          traefik-dashboard = {
-            port = cfg.entryPoints.traefik.port;
-            host = config.project.address;
-            owner = "services.traefik";
-          };
-        }
-        // optionalAttrs cfg.enableHttps {
-          traefik-https = {
-            port = cfg.entryPoints.https.port;
-            host = config.project.address;
-            owner = "services.traefik";
-          };
-        };
-
+  config = lib.mkMerge [
+    (lib.mkIf cfg.enable {
+      ports.allocations = alloc "traefik-http" cfg.entryPoints.http.port // alloc "traefik-dashboard" cfg.entryPoints.traefik.port // lib.optionalAttrs cfg.enableHttps (alloc "traefik-https" cfg.entryPoints.https.port);
       programs.supervisord.programs.traefik = {
-        command =
-          if pkgs.stdenv.hostPlatform.isDarwin
-          then "sudo -E ${traefikExec}/bin/traefik-exec"
-          else "${traefikExec}/bin/traefik-exec";
+        command = "${lib.optionalString pkgs.stdenv.hostPlatform.isDarwin "sudo -E "}${execBin}/bin/traefik-exec";
         environment = cfg.environment;
       };
-
-      devShell.contents = [traefik-debug];
+      devShell.contents = [(pkgs.writeShellScriptBin "traefik-debug" ''echo "traefik config: ${conf}"; cat ${conf}; echo "traefik static config: ${staticDir}/static.yaml"; cat ${staticDir}/static.yaml'')];
     })
-    (mkIf cfg.debug {
+    (lib.mkIf cfg.debug {
       devShell.hooks.traefik-debug = {
         phase = "setup";
         when = "always";
-        script = ''
-          echo "traefik config: ${traefikConf}"
-          echo "traefik static config: ${staticConfDir}/static.yaml"
-        '';
+        script = ''echo "traefik config: ${conf}"; echo "traefik static config: ${staticDir}/static.yaml"'';
       };
     })
   ];

@@ -4,234 +4,76 @@
   config,
   ...
 }: let
-  inherit
-    (lib)
-    concatMap
-    concatMapStrings
-    concatStringsSep
-    escapeShellArg
-    head
-    mapAttrsToList
-    mkDefault
-    mkEnableOption
-    mkIf
-    mkMerge
-    mkOption
-    optional
-    optionalAttrs
-    optionalString
-    replaceStrings
-    splitString
-    types
-    unique
-    ;
-
+  inherit (import ./_helpers.nix lib) dirs0755 ifThen opt ro;
+  inherit (lib) concatMap concatMapStrings concatStringsSep escapeShellArg head mapAttrsToList mkDefault mkIf mkMerge optional optionalAttrs optionalString replaceStrings splitString unique;
   format = pkgs.formats.ini {listsAsDuplicateKeys = true;};
-
   cfg = config.services.mysql;
   runDir = "${cfg.dataDir}/run";
   logDir = "${cfg.dataDir}/log";
   dataDir = "${cfg.dataDir}/data";
   socket = "${runDir}/mysqld.sock";
+  conf = format.generate "my.cnf" cfg.settings;
 
-  configFile = format.generate "my.cnf" cfg.settings;
-
-  mysqldSettings = cfg.settings.mysqld or {};
-  extraParentDirs = unique (
-    (optional (mysqldSettings ? log_bin && builtins.isString mysqldSettings.log_bin) (builtins.dirOf mysqldSettings.log_bin))
-    ++ (optional (mysqldSettings ? relay_log && builtins.isString mysqldSettings.relay_log) (builtins.dirOf mysqldSettings.relay_log))
-  );
-  extraDirs = unique (
-    optional (mysqldSettings ? innodb_log_group_home_dir && builtins.isString mysqldSettings.innodb_log_group_home_dir) mysqldSettings.innodb_log_group_home_dir
-  );
-
-  escapeIdent = s: "`${replaceStrings ["`"] ["``"] s}`";
-  escapeSqlStr = s: "'${replaceStrings ["\\" "'"] ["\\\\" "\\'"] s}'";
-  formatGrantTarget = target: let
-    parts = splitString "." target;
-    formatPart = p:
-      if p == "*"
-      then "*"
-      else escapeIdent p;
+  ms = cfg.settings.mysqld or {};
+  optDir = k: fn: optional (ms ? ${k} && builtins.isString ms.${k}) (fn ms.${k});
+  extraDirs = unique (optDir "log_bin" builtins.dirOf ++ optDir "relay_log" builtins.dirOf ++ optDir "innodb_log_group_home_dir" (x: x));
+  escId = s: "`${replaceStrings ["`"] ["``"] s}`";
+  escSql = s: "'${replaceStrings ["\\" "'"] ["\\\\" "\\'"] s}'";
+  fmtTarget = t: let
+    p = splitString "." t;
+    f = x: ifThen (x == "*") "*" (escId x);
   in
-    if target == "*.*"
-    then "*.*"
-    else if builtins.length parts == 2
-    then "${formatPart (builtins.elemAt parts 0)}.${formatPart (builtins.elemAt parts 1)}"
-    else escapeIdent target;
-
+    ifThen (t == "*.*") "*.*" (ifThen (builtins.length p == 2) "${f (builtins.elemAt p 0)}.${f (builtins.elemAt p 1)}" (escId t));
   hosts = unique ["localhost" config.project.address cfg.host];
 
   ensureFile = pkgs.writeText "ensure.sql" ''
-    ${concatMapStrings (database: "CREATE DATABASE IF NOT EXISTS ${escapeIdent database};\n") cfg.ensureDatabases}
-    ${concatMapStrings (
-        user:
-          concatStringsSep "\n" (
-            concatMap (
-              host: let
-                userAtHost = "${escapeSqlStr user.name}@${escapeSqlStr host}";
-              in
-                ["CREATE USER IF NOT EXISTS ${userAtHost};"]
-                ++ (mapAttrsToList (
-                    database: permission: "GRANT ${permission} ON ${formatGrantTarget database} TO ${userAtHost};"
-                  )
-                  user.ensurePermissions)
-            )
-            hosts
-          )
-          + "\n"
-      )
-      cfg.ensureUsers}
+    ${concatMapStrings (db: "CREATE DATABASE IF NOT EXISTS ${escId db};\n") cfg.ensureDatabases}
+    ${concatMapStrings (u: concatStringsSep "\n" (concatMap (h: let uh = "${escSql u.name}@${escSql h}"; in ["CREATE USER IF NOT EXISTS ${uh};"] ++ mapAttrsToList (db: p: "GRANT ${p} ON ${fmtTarget db} TO ${uh};") u.ensurePermissions) hosts) + "\n") cfg.ensureUsers}
   '';
 
   mysqld = pkgs.writeShellScriptBin "mysqld" ''
     set -euo pipefail
-    mkdir -p ${escapeShellArg runDir} ${escapeShellArg logDir} \
-      ${concatStringsSep " " (map escapeShellArg (extraParentDirs ++ extraDirs))}
-
+    mkdir -p ${escapeShellArg runDir} ${escapeShellArg logDir} ${concatStringsSep " " (map escapeShellArg extraDirs)}
     if [ ! -d ${escapeShellArg dataDir} ]; then
-      echo "Initializing MySQL database..."
-      tmp_init=${escapeShellArg dataDir}".init.$$"
-      trap 'rm -rf "$tmp_init"' EXIT
-      rm -rf "$tmp_init"
-      ${cfg.package}/bin/mysqld \
-        --defaults-file=${configFile} \
-        --datadir="$tmp_init" \
-        --basedir=${cfg.package} \
-        --initialize-insecure \
-        ${optionalString (cfg.initialScript != null) "--init-file=${cfg.initialScript}"}
-      mv "$tmp_init" ${escapeShellArg dataDir}
-      trap - EXIT
+      tmp=${escapeShellArg dataDir}".init.$$"; trap 'rm -rf "$tmp"' EXIT; rm -rf "$tmp"
+      ${cfg.package}/bin/mysqld --defaults-file=${conf} --datadir="$tmp" --basedir=${cfg.package} --initialize-insecure ${optionalString (cfg.initialScript != null) "--init-file=${cfg.initialScript}"}
+      mv "$tmp" ${escapeShellArg dataDir}; trap - EXIT
     fi
-
-    exec ${cfg.package}/bin/mysqld \
-      --defaults-file=${configFile} \
-      --datadir=${escapeShellArg dataDir} \
-      --basedir=${cfg.package} \
-      --init-file=${ensureFile}
+    exec ${cfg.package}/bin/mysqld --defaults-file=${conf} --datadir=${escapeShellArg dataDir} --basedir=${cfg.package} --init-file=${ensureFile}
   '';
-
-  mysql = pkgs.writeShellScriptBin "mysql" ''
-    exec ${cfg.clientPackage}/bin/mysql \
-      --defaults-file=${configFile} \
-      "$@"
-  '';
-
-  mysqldump = pkgs.writeShellScriptBin "mysqldump" ''
-    exec ${cfg.clientPackage}/bin/mysqldump \
-      --defaults-file=${configFile} \
-      "$@"
-  '';
-
-  defaultUser =
-    if cfg.ensureUsers != []
-    then (head cfg.ensureUsers).name
-    else null;
-  defaultDb =
-    if cfg.ensureDatabases != []
-    then head cfg.ensureDatabases
-    else null;
+  mkClient = n: pkgs.writeShellScriptBin n ''exec ${cfg.clientPackage}/bin/${n} --defaults-file=${conf} "$@"'';
+  clientDefaults = {
+    socket = mkDefault socket;
+    host = mkDefault cfg.host;
+    port = mkDefault cfg.port;
+    get_server_public_key = mkDefault 1;
+  };
 in {
-  imports = [];
-
-  options.services.mysql = with types; {
-    enable = mkEnableOption "MySQL server";
-
-    package = mkOption {
-      type = package;
-      default = pkgs.mysql84;
-      description = "MySQL server package.";
-    };
-
-    clientPackage = mkOption {
-      type = package;
-      default = cfg.package;
-      description = "MySQL client package used for mysql and mysqldump wrappers.";
-    };
-
-    enableClient = mkOption {
-      type = bool;
-      default = cfg.enable;
-      description = "Provide mysql and mysqldump CLI wrappers in devShell even when the daemon is disabled.";
-    };
-
-    dataDir = mkOption {
-      type = str;
-      default = "${config.dir.data}/mysql";
-      description = "Base directory for MySQL data, logs, and socket.";
-    };
-
-    host = mkOption {
-      type = str;
-      default = config.project.address;
-      description = "Bind address for MySQL.";
-    };
-
-    port = mkOption {
-      type = port;
-      default = config.ports.mysql;
-      description = "TCP port for MySQL.";
-    };
-
-    socket = mkOption {
-      type = str;
-      default = socket;
-      readOnly = true;
-      description = "Path to the MySQL UNIX socket.";
-    };
-
-    settings = mkOption {
-      type = format.type;
-      default = {};
-      description = "MySQL INI configuration written to my.cnf.";
-    };
-
-    ensureDatabases = mkOption {
-      type = listOf str;
-      default = [];
-      description = "Databases created automatically at startup.";
-    };
-
-    ensureUsers = mkOption {
-      type = listOf (submodule {
-        options = {
-          name = mkOption {
-            type = str;
-            description = "MySQL username.";
-          };
-          ensurePermissions = mkOption {
-            type = attrsOf str;
-            default = {};
-            description = "Map of '<db>.<table>' -> '<privileges>' grants.";
-          };
-        };
-      });
-      default = [];
-      description = "Database users and grants ensured at startup.";
-    };
-
-    initialScript = mkOption {
-      type = nullOr path;
-      default = null;
-      description = "Optional SQL file executed on initial database bootstrap.";
-    };
+  options.services.mysql = with lib.types; {
+    enable = lib.mkEnableOption "MySQL server";
+    package = opt package pkgs.mysql84;
+    clientPackage = opt package cfg.package;
+    enableClient = opt bool cfg.enable;
+    dataDir = opt str "${config.dir.data}/mysql";
+    host = opt str config.project.address;
+    port = opt port config.ports.mysql;
+    socket = ro str socket;
+    settings = opt format.type {};
+    ensureDatabases = opt (listOf str) [];
+    ensureUsers = opt (listOf (submodule {
+      options = {
+        name = lib.mkOption {type = str;};
+        ensurePermissions = opt (attrsOf str) {};
+      };
+    })) [];
+    initialScript = opt (nullOr path) null;
   };
 
   config = mkMerge [
     (mkIf (cfg.enable || cfg.enableClient) {
       services.mysql.settings = {
-        mysql = {
-          socket = mkDefault socket;
-          host = mkDefault cfg.host;
-          port = mkDefault cfg.port;
-          get_server_public_key = mkDefault 1;
-        };
-        mysqldump = {
-          socket = mkDefault socket;
-          host = mkDefault cfg.host;
-          port = mkDefault cfg.port;
-          get_server_public_key = mkDefault 1;
-        };
+        mysql = clientDefaults;
+        mysqldump = clientDefaults;
         mysqld = {
           bind-address = mkDefault cfg.host;
           port = mkDefault cfg.port;
@@ -244,50 +86,29 @@ in {
           innodb_log_group_home_dir = mkDefault logDir;
         };
       };
-
       devShell.env =
         {
           MYSQL_HOST = mkDefault cfg.host;
           MYSQL_PORT = mkDefault (toString cfg.port);
         }
-        // optionalAttrs cfg.enable {
-          MYSQL_UNIX_PORT = mkDefault socket;
-        }
-        // optionalAttrs (defaultUser != null) {
-          MYSQL_USER = mkDefault defaultUser;
-        }
-        // optionalAttrs (defaultDb != null) {
-          MYSQL_DATABASE = mkDefault defaultDb;
-        };
+        // optionalAttrs cfg.enable {MYSQL_UNIX_PORT = mkDefault socket;}
+        // optionalAttrs (cfg.ensureUsers != []) {MYSQL_USER = mkDefault (head cfg.ensureUsers).name;}
+        // optionalAttrs (cfg.ensureDatabases != []) {MYSQL_DATABASE = mkDefault (head cfg.ensureDatabases);};
     })
-
-    (mkIf cfg.enableClient {
-      devShell.contents = [
-        mysql
-        mysqldump
-      ];
-    })
-
+    (mkIf cfg.enableClient {devShell.contents = [(mkClient "mysql") (mkClient "mysqldump")];})
     (mkIf cfg.enable {
-      project.directories = {
-        "${cfg.dataDir}".mode = "0755";
-        "${runDir}".mode = "0755";
-        "${logDir}".mode = "0755";
-      };
-
+      project.directories = dirs0755 [cfg.dataDir runDir logDir];
       ports.allocations.mysql = {
         port = cfg.port;
         host = cfg.host;
         owner = "services.mysql";
       };
-
       programs.supervisord.programs.mysql = {
         stopwaitsecs = 60;
         startsecs = 5;
         readiness.tcp = "${cfg.host}:${toString cfg.port}";
         command = "${mysqld}/bin/mysqld";
       };
-
       devShell.contents = [mysqld];
     })
   ];

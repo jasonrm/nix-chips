@@ -4,104 +4,51 @@
   config,
   ...
 }: let
-  inherit (lib) escapeShellArg filterAttrs mkDefault mkEnableOption mkIf mkOption optionalString types;
+  inherit (lib) escapeShellArg filterAttrs mapAttrs mkDefault mkEnableOption mkIf mkOption optionalString types;
   cfg = config.programs.lefthook;
-
   yamlFormat = pkgs.formats.yaml {};
-
-  pruneCommand = c: filterAttrs (_: v: v != null) c;
-
-  pruneHook = hook: let
-    cleaned = filterAttrs (_: v: v != null) hook;
-    cmds = filterAttrs (_: c: c.run != null) (hook.commands or {});
-  in
-    cleaned
-    // {
-      commands = lib.mapAttrs (_: pruneCommand) cmds;
-    };
-
-  prunedConfig =
-    cfg.config
+  mkOpt = type: default: mkOption {inherit type default;};
+  pruneHook = h: filterAttrs (_: v: v != null) h // {commands = mapAttrs (_: filterAttrs (_: v: v != null)) (filterAttrs (_: c: c.run != null) (h.commands or {}));};
+  cfgFile = yamlFormat.generate "lefthook.yml" (cfg.config
     // {
       pre-commit = pruneHook cfg.config.pre-commit;
       pre-push = pruneHook cfg.config.pre-push;
-    };
-
-  leftHookConfigFile = yamlFormat.generate "lefthook.yml" prunedConfig;
-
-  lefthookCommand = with types; {
-    options = {
-      glob = mkOption {
-        type = nullOr str;
-        default = null;
-      };
-      run = mkOption {
-        type = nullOr str;
-        default = null;
-      };
-      skip = mkOption {
-        type = bool;
-        default = false;
-      };
-      root = mkOption {
-        type = nullOr str;
-        default = null;
-      };
-      stage_fixed = mkOption {
-        type = bool;
-        default = false;
+    });
+  hookSub = with types;
+    submodule {
+      options = {
+        commands = mkOpt (nullOr (attrsOf (submodule {
+          options = {
+            glob = mkOpt (nullOr str) null;
+            run = mkOpt (nullOr str) null;
+            skip = mkOpt bool false;
+            root = mkOpt (nullOr str) null;
+            stage_fixed = mkOpt bool false;
+          };
+        }))) {};
+        parallel = mkOpt (nullOr bool) null;
+        piped = mkOpt (nullOr bool) null;
       };
     };
-  };
-
-  lefthookConfig = with types; {
-    options = {
-      commands = mkOption {
-        type = nullOr (attrsOf (submodule lefthookCommand));
-        default = {};
-      };
-      parallel = mkOption {
-        type = nullOr bool;
-        default = null;
-      };
-      piped = mkOption {
-        type = nullOr bool;
-        default = null;
-      };
-    };
-  };
-
-  lefthookGlobalConfig = with types; {
-    options = {
-      skip_output = mkOption {
-        type = listOf str;
-        default = [];
-      };
-      pre-commit = mkOption {
-        type = submodule lefthookConfig;
-        default = {};
-      };
-      pre-push = mkOption {
-        type = submodule lefthookConfig;
-        default = {};
-      };
-    };
+  gitleaks = sub: ''if [ -f gitleaks-report.json ]; then exec ${pkgs.gitleaks}/bin/gitleaks --baseline-path gitleaks-report.json ${sub}; else exec ${pkgs.gitleaks}/bin/gitleaks ${sub}; fi'';
+  task = "${pkgs.go-task}/bin/task";
+  mkFmt = glob: run: {
+    glob = mkDefault glob;
+    run = mkDefault run;
+    stage_fixed = true;
   };
 in {
   options.programs.lefthook = with types; {
     enable = mkEnableOption "lefthook support";
-    config = mkOption {
-      type = submodule lefthookGlobalConfig;
-      default = {};
-    };
-    filename = mkOption {
-      type = str;
-      default = "lefthook.yml";
-    };
-    addToGitIgnore = mkOption {
-      type = bool;
-      default = false;
-    };
+    config = mkOpt (submodule {
+      options = {
+        skip_output = mkOpt (listOf str) [];
+        pre-commit = mkOpt hookSub {};
+        pre-push = mkOpt hookSub {};
+      };
+    }) {};
+    filename = mkOpt str "lefthook.yml";
+    addToGitIgnore = mkOpt bool false;
   };
 
   config = mkIf cfg.enable {
@@ -109,106 +56,37 @@ in {
     programs.taskfile.config.tasks = {
       check-unresolved-conflicts = {
         desc = "Check For Unresolved Git Conflicts";
-        cmds = [
-          ''
-            if ${pkgs.jujutsu}/bin/jj root >/dev/null 2>&1; then
-              if ${pkgs.jujutsu}/bin/jj resolve --list 2>/dev/null | ${pkgs.gnugrep}/bin/grep -q .; then
-                exit 1
-              fi
-            else
-              ! ${pkgs.ripgrep}/bin/rg "^(<{7}|>{7})( |$)" --with-filename --count {{.CLI_ARGS | default "."}}
-            fi
-          ''
-        ];
+        cmds = [''if ${pkgs.jujutsu}/bin/jj root >/dev/null 2>&1; then ! ${pkgs.jujutsu}/bin/jj resolve --list 2>/dev/null | ${pkgs.gnugrep}/bin/grep -q .; else ! ${pkgs.ripgrep}/bin/rg "^(<{7}|>{7})( |$)" --with-filename --count {{.CLI_ARGS | default "."}}; fi''];
       };
       check-gitleaks-detect = {
         desc = "Check For Secrets In Git History";
-        cmds = [
-          ''
-            if [ -f gitleaks-report.json ]; then
-              exec ${pkgs.gitleaks}/bin/gitleaks --baseline-path gitleaks-report.json detect -v
-            else
-              exec ${pkgs.gitleaks}/bin/gitleaks detect -v
-            fi
-          ''
-        ];
+        cmds = [(gitleaks "detect -v")];
       };
       check-gitleaks-protect = {
         desc = "Check For Secrets In Staged Changes";
-        cmds = [
-          ''
-            if [ -f gitleaks-report.json ]; then
-              exec ${pkgs.gitleaks}/bin/gitleaks --baseline-path gitleaks-report.json protect --staged -v
-            else
-              exec ${pkgs.gitleaks}/bin/gitleaks protect --staged -v
-            fi
-          ''
-        ];
+        cmds = [(gitleaks "protect --staged -v")];
       };
-
-      check = {
-        deps = ["check-unresolved-conflicts"];
-      };
+      check.deps = ["check-unresolved-conflicts"];
     };
-
     programs.lefthook.config = {
-      skip_output = [
-        "meta"
-        "execution"
-        "execution_out"
-      ];
+      skip_output = ["meta" "execution" "execution_out"];
       pre-commit = {
-        commands = {
-          format-nix = {
-            glob = mkDefault "*.nix";
-            run = mkDefault "${pkgs.go-task}/bin/task format-nix -- {staged_files}";
-            stage_fixed = true;
-          };
-          jpegtran = {
-            glob = mkDefault "*.{jpg,jpeg}";
-            run = mkDefault ''
-              for FILE in {staged_files}; do
-                tmp="$(${pkgs.coreutils}/bin/mktemp "$FILE.XXXXXX")"
-                if ${pkgs.libjpeg}/bin/jpegtran -copy none -optimize -progressive -outfile "$tmp" "$FILE"; then
-                  ${pkgs.coreutils}/bin/mv "$tmp" "$FILE"
-                else
-                  ${pkgs.coreutils}/bin/rm -f "$tmp"
-                  exit 1
-                fi
-              done
-            '';
-            stage_fixed = true;
-          };
-          oxipng = {
-            glob = mkDefault "*.png";
-            run = mkDefault "${pkgs.oxipng}/bin/oxipng -o 3 -i 0 --strip safe {staged_files}";
-            stage_fixed = true;
-          };
-          format-json = {
-            glob = mkDefault "*.json";
-            run = mkDefault "${pkgs.go-task}/bin/task format-json -- {staged_files}";
-            stage_fixed = true;
-          };
-          check-unresolved-conflicts = {
-            run = mkDefault "${pkgs.go-task}/bin/task check-unresolved-conflicts -- {staged_files}";
-          };
-          check-gitleaks-protect = {
-            run = mkDefault "${pkgs.go-task}/bin/task check-gitleaks-protect";
-          };
-        };
         parallel = mkDefault false;
         piped = mkDefault true;
+        commands = {
+          format-nix = mkFmt "*.nix" "${task} format-nix -- {staged_files}";
+          jpegtran = mkFmt "*.{jpg,jpeg}" ''for F in {staged_files}; do tmp="$(${pkgs.coreutils}/bin/mktemp "$F.XXXXXX")"; if ${pkgs.libjpeg}/bin/jpegtran -copy none -optimize -progressive -outfile "$tmp" "$F"; then ${pkgs.coreutils}/bin/mv "$tmp" "$F"; else ${pkgs.coreutils}/bin/rm -f "$tmp"; exit 1; fi; done'';
+          oxipng = mkFmt "*.png" "${pkgs.oxipng}/bin/oxipng -o 3 -i 0 --strip safe {staged_files}";
+          format-json = mkFmt "*.json" "${task} format-json -- {staged_files}";
+          check-unresolved-conflicts.run = mkDefault "${task} check-unresolved-conflicts -- {staged_files}";
+          check-gitleaks-protect.run = mkDefault "${task} check-gitleaks-protect";
+        };
       };
       pre-push = {
-        commands = {
-          check-gitleaks-detect = {
-            run = mkDefault "${pkgs.go-task}/bin/task check-gitleaks-detect";
-          };
-        };
         parallel = mkDefault true;
+        commands.check-gitleaks-detect.run = mkDefault "${task} check-gitleaks-detect";
       };
     };
-
     devShell = {
       contents = [pkgs.lefthook];
       hooks.lefthook = {
@@ -216,20 +94,15 @@ in {
         script =
           ''
             git_hooks_dir="$(${pkgs.git}/bin/git rev-parse --git-path hooks 2>/dev/null || true)"
-            if [ "$(readlink ${escapeShellArg cfg.filename} 2>/dev/null || true)" != ${escapeShellArg "${leftHookConfigFile}"} ] || { [ -n "$git_hooks_dir" ] && [ ! -e "$git_hooks_dir/pre-commit" ]; }; then
-              ln -sf ${escapeShellArg "${leftHookConfigFile}"} ${escapeShellArg cfg.filename}
-              if ${pkgs.git}/bin/git rev-parse --git-dir >/dev/null 2>&1; then
-                ${pkgs.lefthook}/bin/lefthook install
-              fi
+            if [ "$(readlink ${escapeShellArg cfg.filename} 2>/dev/null || true)" != ${escapeShellArg "${cfgFile}"} ] || { [ -n "$git_hooks_dir" ] && [ ! -e "$git_hooks_dir/pre-commit" ]; }; then
+              ln -sf ${escapeShellArg "${cfgFile}"} ${escapeShellArg cfg.filename}
+              ${pkgs.git}/bin/git rev-parse --git-dir >/dev/null 2>&1 && ${pkgs.lefthook}/bin/lefthook install || true
             fi
           ''
           + optionalString cfg.addToGitIgnore ''
-            if exclude_file="$(${pkgs.git}/bin/git rev-parse --git-path info/exclude 2>/dev/null)"; then
-              mkdir -p "$(dirname "$exclude_file")"
-              touch "$exclude_file"
-              if ! ${pkgs.gnugrep}/bin/grep -Fqx ${escapeShellArg cfg.filename} "$exclude_file"; then
-                printf '%s\n' ${escapeShellArg cfg.filename} >> "$exclude_file"
-              fi
+            if ex="$(${pkgs.git}/bin/git rev-parse --git-path info/exclude 2>/dev/null)"; then
+              mkdir -p "$(dirname "$ex")"; touch "$ex"
+              ${pkgs.gnugrep}/bin/grep -Fqx ${escapeShellArg cfg.filename} "$ex" || printf '%s\n' ${escapeShellArg cfg.filename} >> "$ex"
             fi
           '';
       };

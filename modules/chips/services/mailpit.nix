@@ -4,43 +4,21 @@
   pkgs,
   ...
 }: let
-  inherit (lib) getExe mkEnableOption mkIf mkOption types;
-
+  inherit (import ./_helpers.nix lib) opt;
   cfg = config.services.mailpit;
 in {
-  options.services.mailpit = with types; {
-    enable = mkEnableOption "Mailpit";
-    package = mkOption {
-      type = package;
-      default = pkgs.mailpit;
-      description = "Mailpit package to run.";
-    };
-    bindAddress = mkOption {
-      type = str;
-      default = config.project.address;
-      description = "Address Mailpit SMTP and HTTP servers bind to.";
-    };
-    smtpPort = mkOption {
-      type = port;
-      default = config.ports.mailpitSmtp;
-      description = "SMTP listen port.";
-    };
-    httpPort = mkOption {
-      type = port;
-      default = config.ports.mailpitHttp;
-      description = "HTTP UI/API listen port.";
-    };
-    hostname = mkOption {
-      type = str;
-      default = "mail.${config.project.domainSuffix}";
-      description = "Hostname routed to the Mailpit web UI.";
-    };
+  options.services.mailpit = with lib.types; {
+    enable = lib.mkEnableOption "Mailpit";
+    package = opt package pkgs.mailpit;
+    bindAddress = opt str config.project.address;
+    smtpPort = opt port config.ports.mailpitSmtp;
+    httpPort = opt port config.ports.mailpitHttp;
+    hostname = opt str "mail.${config.project.domainSuffix}";
   };
-
-  config = mkIf cfg.enable {
+  config = lib.mkIf cfg.enable {
     services.managed.mailpit = {
       enable = true;
-      command = "${getExe cfg.package} --smtp ${cfg.bindAddress}:${toString cfg.smtpPort} --listen ${cfg.bindAddress}:${toString cfg.httpPort}";
+      command = "${lib.getExe cfg.package} --smtp ${cfg.bindAddress}:${toString cfg.smtpPort} --listen ${cfg.bindAddress}:${toString cfg.httpPort}";
       ports = {
         smtp = cfg.smtpPort;
         http = cfg.httpPort;
@@ -59,7 +37,6 @@ in {
         MAIL_MAILER = "smtp";
       };
     };
-
     devShell.contents = [cfg.package];
   };
 }

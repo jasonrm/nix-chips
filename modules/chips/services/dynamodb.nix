@@ -4,40 +4,20 @@
   config,
   ...
 }: let
-  inherit
-    (lib)
-    getExe'
-    mkDefault
-    mkEnableOption
-    mkIf
-    mkOption
-    mkPackageOption
-    types
-    ;
-
+  inherit (import ./_helpers.nix lib) opt;
   cfg = config.services.dynamodb;
-  endpoint = "http://${config.project.address}:${toString cfg.port}";
   domain = "dynamodb.${config.project.domainSuffix}";
 in {
-  options = with types; {
-    services.dynamodb = {
-      enable = mkEnableOption "enable dynamodb";
-      package = mkPackageOption pkgs "dynamodb" {};
-      port = mkOption {
-        type = port;
-        default = config.ports.dynamodb;
-      };
-      dataDir = mkOption {
-        type = str;
-        default = "${config.dir.data}/dynamodb";
-      };
-    };
+  options.services.dynamodb = with lib.types; {
+    enable = lib.mkEnableOption "dynamodb";
+    package = lib.mkPackageOption pkgs "dynamodb" {};
+    port = opt port config.ports.dynamodb;
+    dataDir = opt str "${config.dir.data}/dynamodb";
   };
-
-  config = mkIf cfg.enable {
+  config = lib.mkIf cfg.enable {
     services.managed.dynamodb = {
       enable = true;
-      command = getExe' cfg.package "dynamodb-local";
+      command = lib.getExe' cfg.package "dynamodb-local";
       workingDirectory = cfg.dataDir;
       dirs.${cfg.dataDir}.mode = "0755";
       ports.http = cfg.port;
@@ -52,14 +32,11 @@ in {
           port = "http";
         }
       ];
-      runtimeEnv = {
-        AWS_ENDPOINT_URL_DYNAMODB = endpoint;
-      };
+      runtimeEnv.AWS_ENDPOINT_URL_DYNAMODB = "http://${config.project.address}:${toString cfg.port}";
     };
-
     devShell.env = {
-      DYNAMODB_PORT = mkDefault (toString cfg.port);
-      DYNAMODB_DOMAIN = mkDefault domain;
+      DYNAMODB_PORT = lib.mkDefault (toString cfg.port);
+      DYNAMODB_DOMAIN = lib.mkDefault domain;
     };
   };
 }

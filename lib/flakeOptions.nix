@@ -1,211 +1,40 @@
 {lib, ...}: let
-  inherit (lib) mkOption types;
-
+  inherit (lib) genAttrs isDerivation mkOption types;
+  mergeAttrs = a: b:
+    if builtins.isAttrs a && builtins.isAttrs b && !isDerivation a && !isDerivation b
+    then a // b
+    else b;
   perSystemType = lib.mkOptionType {
     name = "perSystemFunction";
     description = "function returning per-system flake outputs";
     check = builtins.isFunction;
-    merge = _loc: defs: args:
-      builtins.foldl' (
-        acc: def: let
-          res = def.value args;
-        in
-          builtins.foldl' (
-            inner: key: let
-              prev = inner.${key} or null;
-              next = res.${key};
-            in
-              inner
-              // {
-                ${key} =
-                  if builtins.isAttrs prev && builtins.isAttrs next && !(lib.isDerivation prev) && !(lib.isDerivation next)
-                  then prev // next
-                  else next;
-              }
-          )
-          acc (builtins.attrNames res)
-      ) {}
+    merge = _: defs: args:
+      builtins.foldl' (acc: def: let
+        res = def.value args;
+      in
+        builtins.foldl' (m: k: m // {${k} = mergeAttrs (m.${k} or null) res.${k};}) acc (builtins.attrNames res)) {}
       defs;
   };
+  mkOpt = type: default: description: mkOption {inherit type default description;};
 in {
   options = {
     inputs = mkOption {
       type = types.attrs;
-      description = ''
-        The consuming flake's inputs. Pass `inherit inputs;`.
-        When homeConfigurations, nixosConfigurations, or darwinConfigurations
-        are used, a `home-manager` input is looked up here.
-        When a `nixpkgs-unstable` input is present, it is exposed as
-        `pkgs.unstable` in all package sets.
-      '';
+      description = "Consuming flake inputs (`inherit inputs;`).";
     };
-
-    outputs = mkOption {
-      type = types.lazyAttrsOf types.raw;
-      default = {};
-      description = "Extra top-level flake outputs (e.g. templates, lib) merged over the generated outputs.";
-    };
-
-    systems = mkOption {
-      type = types.listOf types.str;
-      default = [
-        "aarch64-darwin"
-        "aarch64-linux"
-        "x86_64-linux"
-      ];
-      description = "Systems for which per-system flake outputs are generated.";
-    };
-
-    sources = {
-      apps = mkOption {
-        type = types.nullOr types.path;
-        default = null;
-        description = "Directory containing app definitions.";
-      };
-
-      checks = mkOption {
-        type = types.nullOr types.path;
-        default = null;
-        description = "Directory containing NixOS test check definitions.";
-      };
-
-      devShells = mkOption {
-        type = types.nullOr types.path;
-        default = null;
-        description = "Directory containing development shell configurations.";
-      };
-
-      packages = mkOption {
-        type = types.nullOr types.path;
-        default = null;
-        description = "Directory containing package definitions and overlay packages.";
-      };
-
-      dockerImages = mkOption {
-        type = types.nullOr types.path;
-        default = null;
-        description = "Directory containing Docker image configurations.";
-      };
-
-      nomadJobs = mkOption {
-        type = types.nullOr types.path;
-        default = null;
-        description = "Directory containing Nomad job configurations targeting nomad-driver-nix.";
-      };
-
-      nixosModules = mkOption {
-        type = types.nullOr types.path;
-        default = null;
-        description = "Directory containing additional NixOS modules exported by this flake.";
-      };
-
-      nixosConfigurations = mkOption {
-        type = types.nullOr types.path;
-        default = null;
-        description = "Directory containing NixOS system configurations.";
-      };
-
-      darwinConfigurations = mkOption {
-        type = types.nullOr types.path;
-        default = null;
-        description = "Directory containing nix-darwin system configurations.";
-      };
-
-      homeConfigurations = mkOption {
-        type = types.nullOr types.path;
-        default = null;
-        description = "Directory containing Home Manager configurations.";
-      };
-    };
-
-    devShells = {
-      aliases = mkOption {
-        type = types.attrsOf types.str;
-        default = {};
-        description = ''
-          Extra devShell names exposed as aliases of existing shells,
-          e.g. { user-laptop = "user-desktop"; }. Useful when several
-          hostnames should resolve to the same shell without stub files.
-        '';
-      };
-    };
-
+    outputs = mkOpt (types.attrsOf types.anything) {} "Extra top-level flake outputs.";
+    systems = mkOpt (types.listOf types.str) ["aarch64-darwin" "aarch64-linux" "x86_64-linux"] "Target systems.";
+    sources = genAttrs ["apps" "checks" "devShells" "packages" "dockerImages" "nomadJobs" "nixosModules" "nixosConfigurations" "darwinConfigurations" "homeConfigurations"] (
+      n: mkOpt (types.nullOr types.path) null "Directory containing ${n}."
+    );
+    devShells.aliases = mkOpt (types.attrsOf types.str) {} "Alias names for existing devShells.";
     nixpkgs = {
-      config = mkOption {
-        type = types.lazyAttrsOf types.raw;
-        default = {};
-        description = "Nixpkgs configuration passed to imported package sets.";
-      };
-
-      overlays = mkOption {
-        type = types.listOf types.raw;
-        default = [];
-        description = "Nixpkgs overlays applied to all package sets.";
-      };
+      config = mkOpt (types.lazyAttrsOf types.raw) {} "Nixpkgs config.";
+      overlays = mkOpt (types.listOf types.raw) [] "Nixpkgs overlays.";
     };
-
-    modules = {
-      chips = mkOption {
-        type = types.listOf types.raw;
-        default = [];
-        description = "Additional nix-chips modules included in development shells and Docker images.";
-      };
-
-      nixos = mkOption {
-        type = types.listOf types.raw;
-        default = [];
-        description = "Additional NixOS modules included in NixOS configurations and checks.";
-      };
-
-      darwin = mkOption {
-        type = types.listOf types.raw;
-        default = [];
-        description = "Additional nix-darwin modules included in darwin configurations.";
-      };
-
-      home = mkOption {
-        type = types.listOf types.raw;
-        default = [];
-        description = "Additional Home Manager modules included in home configurations.";
-      };
-
-      nomadJobs = mkOption {
-        type = types.listOf types.raw;
-        default = [];
-        description = "Additional nix-chips modules included in Nomad job evaluations.";
-      };
-    };
-
-    specialArgs = {
-      nixos = mkOption {
-        type = types.lazyAttrsOf types.raw;
-        default = {};
-        description = "Extra specialArgs passed to NixOS system evaluations.";
-      };
-
-      darwin = mkOption {
-        type = types.lazyAttrsOf types.raw;
-        default = {};
-        description = "Extra specialArgs passed to nix-darwin system evaluations.";
-      };
-
-      home = mkOption {
-        type = types.lazyAttrsOf types.raw;
-        default = {};
-        description = "Extra specialArgs passed to Home Manager evaluations.";
-      };
-    };
-
-    darwin.lib = mkOption {
-      type = types.nullOr types.raw;
-      default = null;
-      description = "nix-darwin library, usually nix-darwin.lib.";
-    };
-
-    perSystem = mkOption {
-      type = perSystemType;
-      default = {...}: {};
-      description = "Function producing additional per-system flake outputs such as packages and apps. Called with `{pkgs, system, inputs, self}`.";
-    };
+    modules = genAttrs ["chips" "nixos" "darwin" "home" "nomadJobs"] (n: mkOpt (types.listOf types.raw) [] "Extra ${n} modules.");
+    specialArgs = genAttrs ["nixos" "darwin" "home"] (n: mkOpt (types.lazyAttrsOf types.raw) {} "Extra specialArgs for ${n}.");
+    darwin.lib = mkOpt (types.nullOr types.raw) null "nix-darwin library (e.g. `nix-darwin.lib`).";
+    perSystem = mkOpt perSystemType ({...}: {}) "Per-system `{pkgs, system, inputs, self}` outputs function.";
   };
 }

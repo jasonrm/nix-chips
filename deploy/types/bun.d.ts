@@ -1,7 +1,6 @@
 interface ImportMeta {
   readonly main: boolean;
 }
-
 interface RequestInit {
   tls?: {
     ca?: string;
@@ -10,7 +9,6 @@ interface RequestInit {
     rejectUnauthorized?: boolean;
   };
 }
-
 declare const process: {
   argv: string[];
   env: Record<string, string | undefined>;
@@ -19,139 +17,66 @@ declare const process: {
   pid: number;
   cwd(): string;
   exit(code?: number): never;
-  stdout: {
-    write(chunk: string | Uint8Array): boolean;
-  };
-  stderr: {
-    write(chunk: string | Uint8Array): boolean;
-  };
-  on(event: string, listener: (...args: unknown[]) => void): void;
-  off(event: string, listener: (...args: unknown[]) => void): void;
-  removeListener(event: string, listener: (...args: unknown[]) => void): void;
+  stdout: { write(s: string | Uint8Array): boolean };
+  stderr: { write(s: string | Uint8Array): boolean };
+  on(ev: string, fn: (...a: unknown[]) => void): void;
 };
-
 declare const Buffer: {
-  from(
-    input: string | Uint8Array | ArrayBuffer,
-    encoding?: string,
-  ): Uint8Array & {
-    toString(encoding?: string): string;
-  };
-  concat(list: Uint8Array[]): Uint8Array;
+  from(s: string, e?: string): { toString(e?: string): string };
 };
-
 declare namespace Bun {
-  interface Subprocess {
-    stdout: ReadableStream<Uint8Array>;
-    stderr: ReadableStream<Uint8Array>;
+  type O = { cwd?: string; env?: object; stdout?: string; stderr?: string };
+  type P = {
+    stdout: ReadableStream;
+    stderr: ReadableStream;
     exited: Promise<number>;
-    kill(signal?: number): void;
-  }
-
-  interface SyncSubprocess {
-    exitCode: number;
-    stdout: Uint8Array & { toString(encoding?: string): string };
-    stderr: Uint8Array & { toString(encoding?: string): string };
-  }
-
-  function spawn(
-    cmd: string[],
-    options?: {
-      cwd?: string;
-      env?: Record<string, string | undefined>;
-      stdout?: "pipe" | "inherit" | "ignore";
-      stderr?: "pipe" | "inherit" | "ignore";
-    },
-  ): Subprocess;
-
+  };
+  function spawn(cmd: string[], o?: O): P;
   function spawnSync(
     cmd: string[],
-    options?: {
-      cwd?: string;
-      env?: Record<string, string | undefined>;
-      stdout?: "pipe" | "inherit" | "ignore";
-      stderr?: "pipe" | "inherit" | "ignore";
-    },
-  ): SyncSubprocess;
+    o?: O,
+  ): { exitCode: number; stdout: { toString(): string } };
 }
-
 declare module "bun:test" {
-  export function describe(name: string, fn: () => void | Promise<void>): void;
-  export function test(name: string, fn: () => void | Promise<void>): void;
+  type Fn = () => void | Promise<void>;
+  export function test(name: string, fn: Fn): void;
   export namespace test {
-    export function skipIf(
-      condition: boolean,
-    ): (name: string, fn: () => void | Promise<void>) => void;
+    export function skipIf(c: boolean): (name: string, fn: Fn) => void;
   }
-  export function it(name: string, fn: () => void | Promise<void>): void;
-  export function beforeEach(fn: () => void | Promise<void>): void;
-  export function afterEach(fn: () => void | Promise<void>): void;
-  export function beforeAll(fn: () => void | Promise<void>): void;
-  export function afterAll(fn: () => void | Promise<void>): void;
-
-  export interface ExpectMatchers<T> {
-    toBe(expected: T): void;
-    toEqual(expected: unknown): void;
-    toContain(expected: unknown): void;
-    toMatch(expected: RegExp | string): void;
-    toHaveLength(expected: number): void;
+  export interface M<T> {
+    toBe(e: T): void;
+    toEqual(e: unknown): void;
+    toContain(e: unknown): void;
+    toThrow(e?: RegExp | string): void;
     toBeUndefined(): void;
     toBeNull(): void;
-    toBeDefined(): void;
-    toBeTruthy(): void;
-    toBeFalsy(): void;
-    toBeGreaterThan(expected: number): void;
-    toBeLessThan(expected: number): void;
-    toThrow(expected?: RegExp | string): void;
-    not: ExpectMatchers<T>;
-    resolves: ExpectMatchers<Awaited<T>>;
-    rejects: ExpectMatchers<unknown>;
+    not: M<T>;
+    rejects: M<unknown>;
   }
-
-  export function expect<T>(value: T): ExpectMatchers<T>;
+  export function expect<T>(v: T): M<T>;
 }
-
 declare module "node:fs" {
-  export function existsSync(path: string): boolean;
-  export function readFileSync(path: string, encoding: "utf8"): string;
-  export function writeFileSync(
-    path: string,
-    data: string | Uint8Array,
-    options?: { mode?: number; encoding?: string },
-  ): void;
-  export function mkdirSync(
-    path: string,
-    options?: { recursive?: boolean; mode?: number },
-  ): string | undefined;
-  export function mkdtempSync(prefix: string): string;
-  export function chmodSync(path: string, mode: number): void;
-  export function rmSync(
-    path: string,
-    options?: { recursive?: boolean; force?: boolean },
-  ): void;
-  export function renameSync(oldPath: string, newPath: string): void;
-  export function statSync(path: string): { mode: number; size: number };
+  export function existsSync(p: string): boolean;
+  export function readFileSync(p: string, e: "utf8"): string;
+  export function writeFileSync(p: string, d: string, o?: object): void;
+  export function mkdirSync(p: string, o?: object): void;
+  export function chmodSync(p: string, m: number): void;
+  export function rmSync(p: string, o?: object): void;
+  export function renameSync(a: string, b: string): void;
+  export function statSync(p: string): { mode: number };
 }
-
 declare module "node:os" {
   export function tmpdir(): string;
   export function homedir(): string;
 }
-
 declare module "node:path" {
-  export function join(...paths: string[]): string;
-  export function resolve(...paths: string[]): string;
-  export function basename(path: string): string;
-  export function dirname(path: string): string;
+  export function join(...p: string[]): string;
+  export function resolve(...p: string[]): string;
+  export function basename(p: string): string;
+  export function dirname(p: string): string;
 }
-
 declare module "node:crypto" {
-  export function createHash(algorithm: string): {
-    update(data: string | Uint8Array): {
-      digest(encoding: "hex"): string;
-    };
-  };
-  export function randomBytes(size: number): Uint8Array & {
-    toString(encoding: "hex"): string;
-  };
+  type H = { update(d: string): { digest(e: "hex"): string } };
+  export function createHash(a: string): H;
+  export function randomBytes(n: number): { toString(e: "hex"): string };
 }

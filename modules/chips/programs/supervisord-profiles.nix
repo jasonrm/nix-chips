@@ -6,56 +6,27 @@
   inherit (lib) attrValues concatLists concatStringsSep genAttrs listToAttrs mapAttrs mapAttrsToList mkDefault mkIf mkMerge mkOption mkOverride types unique zipAttrs;
   cfg = config.project.profiles;
   metaCfg = config.project.metaProfiles;
-  supervisord = "${config.programs.supervisord.output}/bin/supervisord";
+  sup = "${config.programs.supervisord.output}/bin/supervisord";
   allProfiles = mapAttrs (_: vals: unique (concatLists vals)) (zipAttrs [cfg metaCfg]);
+  mkOpt = type: default: mkOption {inherit type default;};
 in {
   options = with types; {
-    project.profiles = mkOption {
-      type = attrsOf (listOf str);
-      default = {};
-      description = ''
-        Named groups of supervisord programs that start and stop together.
-        Modules add their programs to a profile; members default to
-        `autostart = false` unless explicitly overridden.
-        `task dev` boots only the core (non-profile) services; profiles are
-        started on demand via `task dev:<profile>`, the admin dashboard,
-        or `supervisord ctl`.
-      '';
-    };
+    project.profiles = mkOpt (attrsOf (listOf str)) {};
     project.metaProfiles = mkOption {
       type = attrsOf (listOf str);
       default = {};
       internal = true;
-      description = ''
-        Meta-profile name -> member programs, collected from
-        `programs.supervisord.metaProfiles`. Tag programs where they are
-        defined instead of setting this directly.
-      '';
     };
-    programs.supervisord.metaProfiles = mkOption {
-      type = attrsOf (listOf str);
-      default = {};
-      example = {webpack = ["ff-reports"];};
-      description = ''
-        Program name -> workflows (meta-profiles) it belongs to; declare
-        next to the program definition. Meta-profiles overlap freely and
-        do not create supervisord groups; each gets `task dev:<name>`
-        tasks and a start/stop row on the admin page.
-      '';
-    };
+    programs.supervisord.metaProfiles = mkOpt (attrsOf (listOf str)) {};
   };
 
   config = mkMerge [
     {
-      project.metaProfiles = zipAttrs (concatLists (mapAttrsToList
-        (name: metas: map (meta: {${meta} = name;}) metas)
-        config.programs.supervisord.metaProfiles));
+      project.metaProfiles = zipAttrs (concatLists (mapAttrsToList (n: ms: map (m: {${m} = n;}) ms) config.programs.supervisord.metaProfiles));
     }
     (mkIf (cfg != {}) {
       programs.supervisord.groups = cfg;
-      programs.supervisord.programs = genAttrs (concatLists (attrValues cfg)) (_: {
-        autostart = mkOverride 1400 false;
-      });
+      programs.supervisord.programs = genAttrs (concatLists (attrValues cfg)) (_: {autostart = mkOverride 1400 false;});
     })
     (mkIf (config.programs.supervisord.enable && (cfg != {} || metaCfg != {})) {
       programs.taskfile.enable = mkDefault true;
@@ -63,22 +34,22 @@ in {
         {
           "dev:status" = {
             desc = "Show status of all supervised programs";
-            cmds = ["${supervisord} ctl status"];
+            cmds = ["${sup} ctl status"];
           };
         }
-        // listToAttrs (concatLists (mapAttrsToList (profile: members: [
+        // listToAttrs (concatLists (mapAttrsToList (p: ms: [
             {
-              name = "dev:${profile}";
+              name = "dev:${p}";
               value = {
-                desc = "Start ${profile} profile (${concatStringsSep ", " members})";
-                cmds = ["${supervisord} ctl start ${concatStringsSep " " members}"];
+                desc = "Start ${p} profile (${concatStringsSep ", " ms})";
+                cmds = ["${sup} ctl start ${concatStringsSep " " ms}"];
               };
             }
             {
-              name = "dev:${profile}:stop";
+              name = "dev:${p}:stop";
               value = {
-                desc = "Stop ${profile} profile";
-                cmds = ["${supervisord} ctl stop ${concatStringsSep " " members}"];
+                desc = "Stop ${p} profile";
+                cmds = ["${sup} ctl stop ${concatStringsSep " " ms}"];
               };
             }
           ])

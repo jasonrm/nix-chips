@@ -1,14 +1,11 @@
-chipsInputs @ {nixpkgs, ...}: argsOrList: let
-  userModules =
-    if builtins.isList argsOrList
-    then argsOrList
-    else [argsOrList];
-  evaluated = nixpkgs.lib.evalModules {
-    modules =
-      [
-        ./flakeOptions.nix
-      ]
-      ++ userModules;
-  };
-in
-  import ./flakeOutputs.nix chipsInputs evaluated.config
+chipsInputs @ {nixpkgs, ...}: args:
+import ./flakeOutputs.nix chipsInputs
+(nixpkgs.lib.evalModules {
+  modules =
+    [./flakeOptions.nix]
+    ++ (
+      if builtins.isList args
+      then args
+      else [args]
+    );
+}).config

@@ -4,137 +4,68 @@
   config,
   ...
 }: let
-  inherit
-    (lib)
-    mkIf
-    mkMerge
-    mkOption
-    optionalString
-    types
-    ;
-
+  inherit (import ./_helpers.nix lib) ifThen opt urlScheme;
   cfg = config.project.admin;
-  victoriaCfg = config.services.victorialogs;
-
+  vCfg = config.services.victorialogs;
   chipsSync = "${pkgs.chips-sync or (pkgs.callPackage ../../../sync {})}/bin/chips-sync";
-
-  victorialogsUrl =
-    if !victoriaCfg.enable
-    then null
-    else if config.project.proxy == "haproxy"
-    then "${
-      if config.services.haproxy.frontends.https.enable
-      then "https"
-      else "http"
-    }://logs.${config.project.domainSuffix}"
-    else if config.project.proxy == "traefik"
-    then "${
-      if config.services.traefik.enableHttps
-      then "https"
-      else "http"
-    }://logs.${config.project.domainSuffix}"
-    else "http://${victoriaCfg.host}:${toString victoriaCfg.portHttp}";
-
+  addr = "${config.project.address}:${toString cfg.port}";
+  victorialogsUrl = ifThen (!vCfg.enable) null (ifThen (config.project.proxy == "none") "http://${vCfg.host}:${toString vCfg.portHttp}" "${urlScheme config}://logs.${config.project.domainSuffix}");
   adminConfig = pkgs.writeText "admin-config.json" (builtins.toJSON {
-    inherit (cfg) title;
+    inherit (cfg) title links;
     domain = cfg.host;
-    profiles = config.project.profiles;
-    metaProfiles = config.project.metaProfiles;
-    links = cfg.links;
+    inherit (config.project) profiles metaProfiles;
     inherit victorialogsUrl;
   });
-
-  adminSite = pkgs.runCommand "admin-dashboard-site" {} ''
-    mkdir -p $out
-    cp ${./admin-dashboard/index.html} $out/index.html
-    cp ${adminConfig} $out/config.json
-  '';
+  adminSite = pkgs.runCommand "admin-dashboard-site" {} "mkdir -p $out; cp ${./admin-dashboard/index.html} $out/index.html; cp ${adminConfig} $out/config.json";
 in {
-  options = with types; {
-    project.admin = {
-      enable = mkOption {
-        type = bool;
-        default = true;
-        description = "Admin dashboard for supervised services at the bare project domain.";
+  options.project.admin = with lib.types; {
+    enable = opt bool true;
+    host = opt str config.project.domainSuffix;
+    title = opt str (ifThen (config.project.name != "") config.project.name config.project.domainSuffix);
+    port = opt port 8182;
+    links = opt (listOf (submodule {
+      options = {
+        name = lib.mkOption {type = str;};
+        url = lib.mkOption {type = str;};
       };
-      host = mkOption {
-        type = str;
-        default = config.project.domainSuffix;
-        description = "Hostname the dashboard is served on.";
-      };
-      title = mkOption {
-        type = str;
-        default =
-          if config.project.name != ""
-          then config.project.name
-          else config.project.domainSuffix;
-        defaultText = "project.name, or project.domainSuffix when unset";
-        description = "Page title shown in the dashboard header.";
-      };
-      port = mkOption {
-        type = port;
-        default = 8182;
-        description = "Local static server port backing the dashboard.";
-      };
-      links = mkOption {
-        type = listOf (submodule {
-          options = {
-            name = mkOption {type = str;};
-            url = mkOption {type = str;};
-          };
-        });
-        default = [];
-        description = "Custom header links shown in the dashboard.";
-      };
-    };
+    })) [];
   };
 
-  config = mkIf cfg.enable (mkMerge [
+  config = lib.mkIf cfg.enable (lib.mkMerge [
     {
-      ports.allocations.admin = {
-        port = cfg.port;
-        host = config.project.address;
-        owner = "project.admin";
-      };
-
       services.managed.admin = {
         enable = true;
-        command = "${chipsSync} serve-static --root ${adminSite} --bind ${config.project.address}:${toString cfg.port}";
-        readiness.http = "http://${config.project.address}:${toString cfg.port}/config.json";
+        command = "${chipsSync} serve-static --root ${adminSite} --bind ${addr}";
+        ports.http = cfg.port;
+        readiness.http = "http://${addr}/config.json";
       };
     }
-
-    (mkIf (config.project.proxy == "haproxy") {
-      # Supervisord's HTTP API lives same-origin under the dashboard host,
-      # with strict Host + Origin validation preceding the catch-all admin route.
-      services.haproxy.routes = {
-        admin-api = {
-          host = cfg.host;
-          backend = "supervisord";
-          priority = 50;
-          pathExact = ["/RPC2"];
-          pathBeg = ["/program/" "/supervisor/"];
-          allowedOrigins = [
-            "https://${cfg.host}"
-            "http://${cfg.host}"
-          ];
+    (lib.mkIf (config.project.proxy == "haproxy") {
+      services.haproxy = {
+        routes = {
+          admin-api = {
+            host = cfg.host;
+            backend = "supervisord";
+            priority = 50;
+            pathExact = ["/RPC2"];
+            pathBeg = ["/program/" "/supervisor/"];
+            allowedOrigins = ["https://${cfg.host}" "http://${cfg.host}"];
+          };
+          admin = {
+            host = cfg.host;
+            backend = "admin";
+            priority = 600;
+          };
         };
-        admin = {
-          host = cfg.host;
-          backend = "admin";
-          priority = 600;
-        };
+        backends.admin.servers = [
+          {
+            name = "admin";
+            address = addr;
+          }
+        ];
       };
-
-      services.haproxy.backends.admin.servers = [
-        {
-          name = "admin";
-          address = "${config.project.address}:${toString cfg.port}";
-        }
-      ];
     })
-
-    (mkIf (config.project.proxy == "traefik") {
+    (lib.mkIf (config.project.proxy == "traefik") {
       services.traefik = {
         routers = {
           admin-api = {
@@ -148,9 +79,7 @@ in {
             rule = "Host(`${cfg.host}`)";
           };
         };
-        services.admin.loadBalancer.servers = [
-          {url = "http://${config.project.address}:${toString cfg.port}";}
-        ];
+        services.admin.loadBalancer.servers = [{url = "http://${addr}";}];
       };
     })
   ]);

@@ -4,109 +4,42 @@
   lib,
   ...
 }: let
-  inherit (lib) mkOption types;
+  opt = type: default: lib.mkOption {inherit type default;};
 in {
   imports = [(modulesPath + "/services/web-servers/nginx/default.nix")];
-
-  options = {
+  options = with lib.types; {
     security = {
-      acme.certs = mkOption {
-        type = types.attrsOf types.anything;
-        default = {};
-      };
-      pki.caBundle = mkOption {
-        type = types.str;
-        default = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-      };
+      acme.certs = opt (attrsOf anything) {};
+      pki.caBundle = opt str "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
     };
-
-    networking.enableIPv6 = mkOption {
-      type = types.bool;
-      default = true;
-    };
-
+    networking.enableIPv6 = opt bool true;
     users = {
-      users = mkOption {
-        type = types.lazyAttrsOf types.anything;
-        default = {};
-      };
-      groups = mkOption {
-        type = types.lazyAttrsOf types.anything;
-        default = {};
-      };
+      users = opt (lazyAttrsOf anything) {};
+      groups = opt (lazyAttrsOf anything) {};
     };
-
     ids = {
-      uids.nginx = mkOption {
-        type = types.int;
-        default = 60;
-      };
-      gids.nginx = mkOption {
-        type = types.int;
-        default = 60;
-      };
+      uids.nginx = opt int 60;
+      gids.nginx = opt int 60;
     };
-
     boot = {
-      kernelPackages = mkOption {
-        type = types.attrs;
-        default = {
-          kernel.version = "6.12";
-        };
-      };
-      kernelModules = mkOption {
-        type = types.listOf types.str;
-        default = [];
-      };
+      kernelPackages = opt attrs {kernel.version = "6.12";};
+      kernelModules = opt (listOf str) [];
     };
-
     systemd = {
-      package = mkOption {
-        type = types.package;
-        default = pkgs.hello;
-      };
-      services = mkOption {
-        type = types.attrsOf (types.submodule {
-          freeformType = types.attrsOf types.anything;
-          options = {
-            wantedBy = mkOption {
-              type = types.listOf types.str;
-              default = [];
-            };
-            before = mkOption {
-              type = types.listOf types.str;
-              default = [];
-            };
-            after = mkOption {
-              type = types.listOf types.str;
-              default = [];
-            };
-            environment = mkOption {
-              type = types.attrsOf types.str;
-              default = {};
-            };
-            serviceConfig = mkOption {
-              type = types.attrsOf types.anything;
-              default = {};
-            };
-          };
-        });
-        default = {};
-      };
-      tmpfiles.rules = mkOption {
-        type = types.listOf types.str;
-        default = [];
-      };
+      package = opt package pkgs.hello;
+      tmpfiles.rules = opt (listOf str) [];
+      services = opt (attrsOf (submodule {
+        freeformType = attrsOf anything;
+        options = {
+          wantedBy = opt (listOf str) [];
+          before = opt (listOf str) [];
+          after = opt (listOf str) [];
+          environment = opt (attrsOf str) {};
+          serviceConfig = opt (attrsOf anything) {};
+        };
+      })) {};
     };
-
-    services.logrotate.settings = mkOption {
-      type = types.lazyAttrsOf types.anything;
-      default = {};
-    };
-
-    environment.etc = mkOption {
-      type = types.lazyAttrsOf types.anything;
-      default = {};
-    };
+    services.logrotate.settings = opt (lazyAttrsOf anything) {};
+    environment.etc = opt (lazyAttrsOf anything) {};
   };
 }

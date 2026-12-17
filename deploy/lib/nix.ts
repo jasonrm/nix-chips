@@ -1,4 +1,4 @@
-import type { DeployJobMeta } from "./types.ts";
+import type { DeployJobMeta, StrMap } from "./types.ts";
 
 export type NixDeployEnv = {
   NIX_CHIPS_DEPLOY_ENV: string;
@@ -9,54 +9,37 @@ export type NixDeployEnv = {
   NIX_CHIPS_DEPLOY_REV: string;
 };
 
-export interface EvalJobResult {
-  jobAttr: string;
-  meta: DeployJobMeta;
-}
+export type EvalJobResult = { jobAttr: string; meta: DeployJobMeta };
 
 export interface NixRunner {
-  listJobs(
-    flakeRef: string,
-    hostSystem: string,
-    env: NixDeployEnv,
-  ): Promise<string[]>;
-  evalJobMeta(
-    flakeRef: string,
-    hostSystem: string,
-    jobAttr: string,
-    env: NixDeployEnv,
-  ): Promise<DeployJobMeta>;
-  evalSingleJobMeta?(
-    flakeRef: string,
-    hostSystem: string,
-    explicitJob: string | undefined,
+  evalJob(
+    ref: string,
+    sys: string,
+    job: string | undefined,
     env: NixDeployEnv,
   ): Promise<EvalJobResult>;
-  buildLocalArtifacts(
-    flakeRef: string,
-    hostSystem: string,
-    jobAttr: string,
-    artifactNames: string[],
+  buildLocal(
+    ref: string,
+    sys: string,
+    job: string,
+    names: string[],
     env: NixDeployEnv,
-    drvPaths?: string[],
+    drvs?: string[],
   ): Promise<void>;
-  copyPathsToTarget(targetHost: string, storePaths: string[]): Promise<void>;
-  findMissingTargetPaths?(
-    targetHost: string,
-    storePaths: string[],
-  ): Promise<string[]>;
-  realizeTargetPackages(
-    flakeRef: string,
-    hostSystem: string,
-    jobAttr: string,
-    targetHost: string,
+  copyToTarget(host: string, paths: string[]): Promise<void>;
+  findMissingTargetPaths?(host: string, paths: string[]): Promise<string[]>;
+  realizeTarget(
+    ref: string,
+    sys: string,
+    job: string,
+    host: string,
     attrs: string[],
     env: NixDeployEnv,
-    drvPaths?: string[],
+    drvs?: string[],
   ): Promise<void>;
 }
 
-const ALLOWED_ENV_KEYS = new Set([
+const ALLOWED = new Set([
   "PATH",
   "HOME",
   "USER",
@@ -67,302 +50,173 @@ const ALLOWED_ENV_KEYS = new Set([
   "TMPDIR",
 ]);
 
-/**
- * Filter environment variables passed to Nix subprocesses (especially `--impure`)
- * so sensitive caller variables (NOMAD_TOKEN, ARCANUM_IDENTITY, cloud secrets)
- * are never exposed to Nix expressions.
- */
 export function buildAllowedNixEnv(
-  baseEnv: Record<string, string | undefined>,
-  extraEnv: Partial<Record<string, string>> = {},
-): Record<string, string> {
-  const result: Record<string, string> = {};
-  for (const [key, value] of Object.entries(baseEnv)) {
-    if (value === undefined) continue;
-    if (ALLOWED_ENV_KEYS.has(key) || key.startsWith("NIX_CHIPS_DEPLOY_")) {
-      result[key] = value;
+  base: Record<string, string | undefined>,
+  extra: Partial<StrMap> = {},
+): StrMap {
+  const out: StrMap = {};
+  for (const src of [base, extra]) {
+    for (const [k, v] of Object.entries(src)) {
+      if (
+        v !== undefined &&
+        (ALLOWED.has(k) || k.startsWith("NIX_CHIPS_DEPLOY_"))
+      ) {
+        out[k] = v;
+      }
     }
   }
-  for (const [key, value] of Object.entries(extraEnv)) {
-    if (value === undefined) continue;
-    if (ALLOWED_ENV_KEYS.has(key) || key.startsWith("NIX_CHIPS_DEPLOY_")) {
-      result[key] = value;
-    }
-  }
-  return result;
+  return out;
 }
 
-async function runNixCapture(
+async function runNix(
   args: string[],
-  extraEnv: Partial<Record<string, string>> = {},
-): Promise<string> {
-  const proc = Bun.spawn(["nix", ...args], {
-    stdout: "pipe",
-    stderr: "pipe",
-    env: buildAllowedNixEnv(process.env, extraEnv),
+  extra: Partial<StrMap> = {},
+  capture = false,
+) {
+  const p = Bun.spawn(["nix", ...args], {
+    stdout: capture ? "pipe" : "inherit",
+    stderr: capture ? "pipe" : "inherit",
+    env: buildAllowedNixEnv(process.env, extra),
   });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
+  if (!capture) {
+    const code = await p.exited;
+    if (code !== 0)
+      throw new Error(`nix ${args.slice(0, 3).join(" ")} failed (${code})`);
+    return "";
+  }
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(p.stdout).text(),
+    new Response(p.stderr).text(),
+    p.exited,
   ]);
-  if (exitCode !== 0) {
-    throw new Error(
-      `nix ${args.slice(0, 3).join(" ")} failed (exit ${exitCode}):\n${stderr.trim()}`,
-    );
-  }
+  if (code !== 0)
+    throw new Error(`nix ${args[0]} failed (${code}):\n${stderr.trim()}`);
   return stdout;
-}
-
-async function runNixStreaming(
-  args: string[],
-  extraEnv: Partial<Record<string, string>> = {},
-): Promise<void> {
-  const proc = Bun.spawn(["nix", ...args], {
-    stdout: "inherit",
-    stderr: "inherit",
-    env: buildAllowedNixEnv(process.env, extraEnv),
-  });
-  const exitCode = await proc.exited;
-  if (exitCode !== 0) {
-    throw new Error(
-      `nix ${args.slice(0, 3).join(" ")} failed with exit code ${exitCode}`,
-    );
-  }
 }
 
 export function parseMissingTargetPathsOutput(
   stdout: string,
-  storePaths: string[],
+  paths: string[],
 ): string[] | null {
-  const trimmed = stdout.trim();
-  if (!trimmed) return null;
-
+  const t = stdout.trim();
+  if (!t) return null;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(trimmed);
+    parsed = JSON.parse(t);
   } catch {
     return null;
   }
-
   if (Array.isArray(parsed)) {
-    const present = new Set<string>();
-    for (const item of parsed) {
-      if (
-        item &&
-        typeof item === "object" &&
-        (item as { valid?: boolean }).valid !== false &&
-        typeof (item as { path?: unknown }).path === "string"
-      ) {
-        present.add((item as { path: string }).path);
-      }
+    const ok = new Set<string>();
+    for (const i of parsed as Array<{
+      path?: unknown;
+      valid?: boolean;
+    } | null>) {
+      if (i && i.valid !== false && typeof i.path === "string") ok.add(i.path);
     }
-    return storePaths.filter((p) => !present.has(p));
+    return paths.filter((p) => !ok.has(p));
   }
-
   if (parsed && typeof parsed === "object") {
-    const record = parsed as Record<string, unknown>;
-    const infoMap =
-      record.info &&
-      typeof record.info === "object" &&
-      !Array.isArray(record.info)
-        ? (record.info as Record<string, unknown>)
-        : record;
-    return storePaths.filter((p) => infoMap[p] == null);
+    const r = parsed as Record<string, unknown>;
+    const info =
+      r.info && typeof r.info === "object" && !Array.isArray(r.info)
+        ? (r.info as Record<string, unknown>)
+        : r;
+    return paths.filter((p) => info[p] == null);
   }
-
   return null;
 }
 
-function buildContextExpr(env: NixDeployEnv): string {
-  const entries = [
-    `env = ${JSON.stringify(env.NIX_CHIPS_DEPLOY_ENV)};`,
-    `namespace = ${JSON.stringify(env.NIX_CHIPS_DEPLOY_NAMESPACE)};`,
-    `baseDomain = ${JSON.stringify(env.NIX_CHIPS_DEPLOY_BASE_DOMAIN)};`,
-    `targetSystem = ${JSON.stringify(env.NIX_CHIPS_DEPLOY_TARGET_SYSTEM)};`,
-    `rev = ${JSON.stringify(env.NIX_CHIPS_DEPLOY_REV)};`,
-  ];
-  return `{ ${entries.join(" ")} }`;
+const impure = (e: NixDeployEnv) =>
+  e.NIX_CHIPS_DEPLOY_SRC ? ["--impure"] : [];
+
+async function buildTargets(
+  drvs: string[],
+  pfx: string,
+  names: string[],
+  extra: string[],
+  env: NixDeployEnv,
+) {
+  if (drvs.length > 0) {
+    await runNix(
+      ["build", ...extra, "--no-link", ...drvs.map((d) => `${d}^*`)],
+      env,
+    );
+  } else if (names.length > 0) {
+    const targets = names.map((n) => `${pfx}.${n}`);
+    await runNix(
+      ["build", ...impure(env), ...extra, "--no-link", ...targets],
+      env,
+    );
+  }
 }
 
 export function createNixRunner(): NixRunner {
   return {
-    async listJobs(flakeRef, hostSystem, env) {
-      const attr = `${flakeRef}#legacyPackages.${hostSystem}.nomadJobs`;
-      const useImpure = env.NIX_CHIPS_DEPLOY_SRC !== "";
-      const args = [
-        "eval",
-        ...(useImpure ? ["--impure"] : []),
-        "--json",
-        attr,
-        "--apply",
-        "builtins.attrNames",
-      ];
-      const out = await runNixCapture(args, env);
-      return JSON.parse(out) as string[];
-    },
-
-    async evalJobMeta(flakeRef, hostSystem, jobAttr, env) {
-      if (!this.evalSingleJobMeta) {
-        throw new Error("evalSingleJobMeta is not implemented.");
-      }
-      const res = await this.evalSingleJobMeta(
-        flakeRef,
-        hostSystem,
-        jobAttr,
+    async evalJob(ref, sys, job, env) {
+      const ctx = `{ env = ${JSON.stringify(env.NIX_CHIPS_DEPLOY_ENV)}; namespace = ${JSON.stringify(env.NIX_CHIPS_DEPLOY_NAMESPACE)}; baseDomain = ${JSON.stringify(env.NIX_CHIPS_DEPLOY_BASE_DOMAIN)}; targetSystem = ${JSON.stringify(env.NIX_CHIPS_DEPLOY_TARGET_SYSTEM)}; rev = ${JSON.stringify(env.NIX_CHIPS_DEPLOY_REV)}; }`;
+      const render = `o = jobs.\${name}; r = if o ? withContext then o.withContext ${ctx} else o; in { jobAttr = name; meta = r.meta; }`;
+      const apply = job
+        ? `jobs: let name = ${JSON.stringify(job)}; in if !(jobs ? \${name}) then { error = "unknown"; available = builtins.attrNames jobs; } else let ${render}`
+        : `jobs: let ns = builtins.attrNames jobs; in if builtins.length ns == 0 then { error = "none"; available = []; } else if builtins.length ns > 1 then { error = "multiple"; available = ns; } else let name = builtins.head ns; ${render}`;
+      const attr = `${ref}#legacyPackages.${sys}.nomadJobs`;
+      const out = await runNix(
+        ["eval", ...impure(env), "--json", attr, "--apply", apply],
         env,
+        true,
       );
-      return res.meta;
-    },
-
-    async evalSingleJobMeta(flakeRef, hostSystem, explicitJob, env) {
-      const attr = `${flakeRef}#legacyPackages.${hostSystem}.nomadJobs`;
-      const useImpure = env.NIX_CHIPS_DEPLOY_SRC !== "";
-      const ctxExpr = buildContextExpr(env);
-      const applyExpr = explicitJob
-        ? `jobs: let name = ${JSON.stringify(explicitJob)}; in if !(jobs ? \${name}) then { error = "unknown"; available = builtins.attrNames jobs; } else let out = jobs.\${name}; rendered = if out ? withContext then out.withContext ${ctxExpr} else out; in { jobAttr = name; meta = rendered.meta; }`
-        : `jobs: let names = builtins.attrNames jobs; in if builtins.length names == 0 then { error = "none"; available = []; } else if builtins.length names > 1 then { error = "multiple"; available = names; } else let name = builtins.head names; out = jobs.\${name}; rendered = if out ? withContext then out.withContext ${ctxExpr} else out; in { jobAttr = name; meta = rendered.meta; }`;
-
-      const args = [
-        "eval",
-        ...(useImpure ? ["--impure"] : []),
-        "--json",
-        attr,
-        "--apply",
-        applyExpr,
-      ];
-      const out = await runNixCapture(args, env);
-      const parsed = JSON.parse(out) as
-        | { error: "none" | "multiple" | "unknown"; available: string[] }
-        | { jobAttr: string; meta: DeployJobMeta };
-
-      if ("error" in parsed) {
-        if (parsed.error === "none") {
-          throw new Error(
-            `No nomadJobs found in ${flakeRef} for ${hostSystem}.`,
-          );
-        }
-        if (parsed.error === "unknown") {
-          throw new Error(
-            `Unknown nomadJob "${explicitJob}" in ${flakeRef} (available: ${parsed.available.join(", ") || "none"}).`,
-          );
-        }
+      const res = JSON.parse(out) as
+        | { error: string; available: string[] }
+        | EvalJobResult;
+      if ("error" in res) {
+        if (res.error === "none")
+          throw new Error(`No nomadJobs in ${ref} (${sys}).`);
+        const avail = res.available.join(", ") || "none";
         throw new Error(
-          `Multiple nomadJobs found (${parsed.available.join(", ")}). Pass --job <name> or set DEPLOY_JOB.`,
+          res.error === "unknown"
+            ? `Unknown nomadJob "${job}" (${avail}).`
+            : `Multiple nomadJobs (${avail}); pass --job.`,
         );
       }
-      return parsed;
+      return res;
     },
-
-    async buildLocalArtifacts(
-      flakeRef,
-      hostSystem,
-      jobAttr,
-      artifactNames,
-      env,
-      drvPaths = [],
-    ) {
-      if (drvPaths.length > 0) {
-        const targets = drvPaths.map((d) => `${d}^*`);
-        await runNixStreaming(["build", "--no-link", ...targets], env);
-        return;
-      }
-      if (artifactNames.length === 0) return;
-      const installables = artifactNames.map(
-        (name) =>
-          `${flakeRef}#legacyPackages.${hostSystem}.nomadJobs.${jobAttr}.localArtifacts.${name}`,
-      );
-      const useImpure = env.NIX_CHIPS_DEPLOY_SRC !== "";
-      await runNixStreaming(
-        [
-          "build",
-          ...(useImpure ? ["--impure"] : []),
-          "--no-link",
-          ...installables,
-        ],
+    buildLocal(ref, sys, job, names, env, drvs = []) {
+      return buildTargets(
+        drvs,
+        `${ref}#legacyPackages.${sys}.nomadJobs.${job}.localArtifacts`,
+        names,
+        [],
         env,
       );
     },
-
-    async copyPathsToTarget(targetHost, storePaths) {
-      if (storePaths.length === 0) return;
-      await runNixStreaming([
-        "copy",
-        "--to",
-        targetHost,
-        "--no-check-sigs",
-        ...storePaths,
-      ]);
+    async copyToTarget(host, paths) {
+      if (paths.length > 0)
+        await runNix(["copy", "--to", host, "--no-check-sigs", ...paths]);
     },
-
-    async findMissingTargetPaths(targetHost, storePaths) {
-      if (storePaths.length === 0) return [];
-      const proc = Bun.spawn(
-        ["nix", "path-info", "--store", targetHost, "--json", ...storePaths],
+    async findMissingTargetPaths(host, paths) {
+      if (paths.length === 0) return [];
+      const p = Bun.spawn(
+        ["nix", "path-info", "--store", host, "--json", ...paths],
         {
           stdout: "pipe",
           stderr: "pipe",
           env: buildAllowedNixEnv(process.env),
         },
       );
-      // Drain stdout and stderr concurrently to avoid pipe deadlocks.
-      const [stdout, _stderr, exitCode] = await Promise.all([
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
-        proc.exited,
+      const [stdout] = await Promise.all([
+        new Response(p.stdout).text(),
+        new Response(p.stderr).text(),
+        p.exited,
       ]);
-      const parsed = parseMissingTargetPathsOutput(stdout, storePaths);
-      if (parsed !== null) {
-        return parsed;
-      }
-      if (exitCode !== 0) {
-        return storePaths;
-      }
-      return storePaths;
+      return parseMissingTargetPathsOutput(stdout, paths) ?? paths;
     },
-
-    async realizeTargetPackages(
-      flakeRef,
-      hostSystem,
-      jobAttr,
-      targetHost,
-      attrs,
-      env,
-      drvPaths = [],
-    ) {
-      if (drvPaths.length > 0) {
-        const targets = drvPaths.map((d) => `${d}^*`);
-        await runNixStreaming(
-          [
-            "build",
-            "--eval-store",
-            "auto",
-            "--store",
-            targetHost,
-            "--no-link",
-            ...targets,
-          ],
-          env,
-        );
-        return;
-      }
-      if (attrs.length === 0) return;
-      const installables = attrs.map(
-        (attr) =>
-          `${flakeRef}#legacyPackages.${hostSystem}.nomadJobs.${jobAttr}.targetPackages.${attr}`,
-      );
-      const useImpure = env.NIX_CHIPS_DEPLOY_SRC !== "";
-      await runNixStreaming(
-        [
-          "build",
-          ...(useImpure ? ["--impure"] : []),
-          "--eval-store",
-          "auto",
-          "--store",
-          targetHost,
-          "--no-link",
-          ...installables,
-        ],
+    realizeTarget(ref, sys, job, host, attrs, env, drvs = []) {
+      const store = ["--eval-store", "auto", "--store", host];
+      return buildTargets(
+        drvs,
+        `${ref}#legacyPackages.${sys}.nomadJobs.${job}.targetPackages`,
+        attrs,
+        store,
         env,
       );
     },

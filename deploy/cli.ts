@@ -23,12 +23,7 @@ import {
   type DecryptFileFn,
   resolveVariableItems,
 } from "./lib/secrets.ts";
-import type {
-  CliOptions,
-  DeployJobMeta,
-  DeployUrl,
-  NomadJobPayload,
-} from "./lib/types.ts";
+import type { DeployJobMeta, DeployUrl, NomadJobPayload } from "./lib/types.ts";
 
 export interface DeployRuntimeDeps {
   cwd?: string;
@@ -42,364 +37,166 @@ export interface DeployRuntimeDeps {
   openUrl?: (url: string) => Promise<void>;
   onLogChunk?: (chunk: string) => void;
   onExecOutput?: {
-    onStdout?: (chunk: string) => void;
-    onStderr?: (chunk: string) => void;
+    onStdout?: (c: string) => void;
+    onStderr?: (c: string) => void;
   };
   stdout?: (line: string) => void;
   stderr?: (line: string) => void;
 }
 
-function requireNomadAddr(
-  opts: CliOptions,
-  env: Record<string, string | undefined>,
-): string {
-  const addr = opts.nomadAddr ?? env.NOMAD_ADDR;
-  if (!addr) {
-    throw new Error(
-      "Nomad address is not configured. Pass --nomad-addr <url> or set NOMAD_ADDR.",
-    );
-  }
-  return addr;
-}
-
-function resolveNamespace(
-  opts: CliOptions,
-  env: Record<string, string | undefined>,
-): string {
-  return opts.namespace ?? env.NOMAD_NAMESPACE ?? "default";
-}
-
-function parseUrlsMeta(meta?: Record<string, string>): DeployUrl[] {
-  const raw = meta?.chips_urls;
-  if (!raw) return [];
+const parseMeta = <T>(raw: string | undefined): T[] => {
   try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as DeployUrl[]) : [];
+    const p = raw ? JSON.parse(raw) : [];
+    return Array.isArray(p) ? (p as T[]) : [];
   } catch {
     return [];
   }
+};
+
+function allocGroup(a: NomadAllocation): string {
+  if (a.TaskGroup) return a.TaskGroup;
+  const dot = a.Name.indexOf(".");
+  const br = a.Name.indexOf("[", dot + 1);
+  return dot >= 0 && br > dot ? a.Name.slice(dot + 1, br) : a.Name;
 }
 
-function parsePurgeVarsMeta(meta?: Record<string, string>): string[] {
-  const raw = meta?.chips_purge_vars;
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? parsed.filter((p): p is string => typeof p === "string")
-      : [];
-  } catch {
-    return [];
-  }
-}
-
-function isRemotePureFlake(flakeRef: string): boolean {
-  return (
-    flakeRef.startsWith("github:") ||
-    flakeRef.startsWith("git+") ||
-    flakeRef.startsWith("flake:")
-  );
-}
-
-function buildNixEnv(
-  opts: CliOptions,
-  env: Record<string, string | undefined>,
-  workspace: WorkspaceInfo,
-  flakeRef: string,
-  envSlug: string,
-  namespace: string,
-): NixDeployEnv {
-  const explicitOrWorkspaceSrc =
-    opts.src !== undefined
-      ? opts.src
-      : isRemotePureFlake(flakeRef)
-        ? ""
-        : workspace.root;
-
-  return {
-    NIX_CHIPS_DEPLOY_ENV: envSlug,
-    NIX_CHIPS_DEPLOY_NAMESPACE: namespace,
-    NIX_CHIPS_DEPLOY_BASE_DOMAIN:
-      opts.baseDomain ?? env.DEPLOY_BASE_DOMAIN ?? "preview.example.com",
-    NIX_CHIPS_DEPLOY_SRC: explicitOrWorkspaceSrc,
-    NIX_CHIPS_DEPLOY_TARGET_SYSTEM:
-      opts.targetSystem ?? env.DEPLOY_TARGET_SYSTEM ?? "x86_64-linux",
-    NIX_CHIPS_DEPLOY_REV: workspace.rev,
-  };
-}
-
-async function resolveSingleJob(
-  nix: NixRunner,
-  flakeRef: string,
-  hostSystem: string,
-  explicitJob: string | undefined,
-  envJob: string | undefined,
-  nixEnv: NixDeployEnv,
-): Promise<{ jobAttr: string; meta: DeployJobMeta }> {
-  const chosen = explicitJob ?? envJob;
-  if (nix.evalSingleJobMeta) {
-    return await nix.evalSingleJobMeta(flakeRef, hostSystem, chosen, nixEnv);
-  }
-  let jobAttr = chosen;
-  if (!jobAttr) {
-    const jobs = await nix.listJobs(flakeRef, hostSystem, nixEnv);
-    if (jobs.length === 1 && jobs[0] !== undefined) {
-      jobAttr = jobs[0];
-    } else if (jobs.length === 0) {
-      throw new Error(`No nomadJobs found in ${flakeRef} for ${hostSystem}.`);
-    } else {
-      throw new Error(
-        `Multiple nomadJobs found (${jobs.join(", ")}). Pass --job <name> or set DEPLOY_JOB.`,
-      );
-    }
-  }
-  const meta = await nix.evalJobMeta(flakeRef, hostSystem, jobAttr, nixEnv);
-  return { jobAttr, meta };
-}
-
-/**
- * Zero-eval job lookup in Nomad by Job.Meta (`chips_managed`, `chips_env`, `chips_job`, `chips_app`)
- * or direct Job.ID match.
- */
-async function resolveManagedNomadJob(
-  nomad: NomadClient,
-  namespace: string,
-  envSlug: string,
-  explicitEnv: string | undefined,
-  jobFilter: string | undefined,
-): Promise<NomadJobSummary> {
-  const jobs = await nomad.listJobs(namespace);
-  const managed = jobs.filter((j) => j.Meta?.chips_managed === "true");
-
-  // Direct Job.ID match when caller passed an explicit job ID (e.g. `deploy logs demo-eng-4120`)
-  if (explicitEnv) {
-    const direct = managed.find(
-      (j) =>
-        j.ID === explicitEnv &&
-        (!jobFilter ||
-          j.Meta?.chips_job === jobFilter ||
-          j.Meta?.chips_app === jobFilter),
-    );
-    if (direct && !managed.some((j) => j.Meta?.chips_env === envSlug)) {
-      return direct;
-    }
-  }
-
-  let matches = managed.filter((j) => j.Meta?.chips_env === envSlug);
-  if (jobFilter) {
-    matches = matches.filter(
-      (j) =>
-        j.Meta?.chips_job === jobFilter ||
-        j.Meta?.chips_app === jobFilter ||
-        j.ID === `${jobFilter}-${envSlug}` ||
-        j.ID === jobFilter,
-    );
-  }
-
-  if (matches.length === 1 && matches[0] !== undefined) {
-    return matches[0];
-  }
-
-  if (matches.length > 1) {
-    throw new Error(
-      `Multiple managed jobs match env "${envSlug}" (${matches.map((m) => m.ID).join(", ")}). Pass --job <name> or set DEPLOY_JOB.`,
-    );
-  }
-
-  const available = managed.map((j) => j.ID).join(", ") || "none";
-  throw new Error(
-    `No nix-chips managed job found for env "${envSlug}"${jobFilter ? ` (job "${jobFilter}")` : ""} in namespace "${namespace}". Active managed jobs: ${available}.`,
-  );
-}
-
-function normalizeUrlPrefixTag(tag: string): string {
-  const trimmed = tag.trim().toLowerCase();
-  const spaceIdx = trimmed.search(/\s/);
-  return spaceIdx >= 0 ? trimmed.slice(0, spaceIdx) : trimmed;
-}
-
-function extractUrlPrefixTags(
-  job: NomadJobPayload["Job"] | undefined,
-): string[] {
-  if (!job?.TaskGroups) return [];
+function routeTags(job: NomadJobPayload["Job"] | undefined): string[] {
   const tags: string[] = [];
-  for (const tg of job.TaskGroups) {
+  for (const tg of job?.TaskGroups ?? []) {
     for (const svc of tg.Services ?? []) {
-      for (const tag of svc.Tags ?? []) {
-        if (tag.toLowerCase().startsWith("urlprefix-")) {
-          tags.push(normalizeUrlPrefixTag(tag));
-        }
+      for (const raw of svc.Tags ?? []) {
+        const t = raw.trim().toLowerCase();
+        if (t.startsWith("urlprefix-")) tags.push(t.split(/\s/, 1)[0] ?? t);
       }
     }
   }
   return tags;
 }
 
-async function checkRouteConflicts(
+async function resolveManagedJob(
   nomad: NomadClient,
-  meta: DeployJobMeta,
-): Promise<void> {
-  const desiredRoutes = new Set(extractUrlPrefixTags(meta.job.Job));
-  if (desiredRoutes.size === 0) return;
+  ns: string,
+  envSlug: string,
+  explicitEnv: string | undefined,
+  jobFilter: string | undefined,
+): Promise<NomadJobSummary> {
+  const managed = (await nomad.listJobs(ns)).filter(
+    (j) => j.Meta?.chips_managed === "true",
+  );
+  const byJob = (j: NomadJobSummary) =>
+    !jobFilter ||
+    j.Meta?.chips_job === jobFilter ||
+    j.Meta?.chips_app === jobFilter;
+  if (explicitEnv) {
+    const direct = managed.find((j) => j.ID === explicitEnv && byJob(j));
+    if (direct && !managed.some((j) => j.Meta?.chips_env === envSlug))
+      return direct;
+  }
+  const matches = managed.filter(
+    (j) =>
+      j.Meta?.chips_env === envSlug &&
+      (byJob(j) || j.ID === `${jobFilter}-${envSlug}` || j.ID === jobFilter),
+  );
+  if (matches.length === 1 && matches[0]) return matches[0];
+  if (matches.length > 1) {
+    throw new Error(
+      `Multiple managed jobs match "${envSlug}" (${matches.map((m) => m.ID).join(", ")}); pass --job.`,
+    );
+  }
+  const avail = managed.map((j) => j.ID).join(", ") || "none";
+  throw new Error(
+    `No nix-chips managed job for "${envSlug}" in "${ns}" (active: ${avail}).`,
+  );
+}
 
-  const jobs = await nomad.listJobs(meta.namespace);
-  const runningOthers = jobs.filter(
+async function checkRouteConflicts(nomad: NomadClient, meta: DeployJobMeta) {
+  const desired = new Set(routeTags(meta.job.Job));
+  if (desired.size === 0) return;
+  const others = (await nomad.listJobs(meta.namespace)).filter(
     (j) => j.ID !== meta.jobName && j.Status === "running",
   );
-  if (runningOthers.length === 0) return;
-
-  for (const other of runningOthers) {
+  for (const other of others) {
     const details = await nomad.getJob(other.ID, meta.namespace);
-    const otherRoutes = extractUrlPrefixTags(details ?? undefined);
-    for (const tag of otherRoutes) {
-      if (desiredRoutes.has(tag)) {
-        if (other.Meta?.chips_managed === "true") {
-          throw new Error(
-            `Route conflict in namespace "${meta.namespace}": ${tag} is already registered by running managed job "${other.ID}". Stop that job in namespace "${meta.namespace}" first.`,
-          );
-        }
-        throw new Error(
-          `Route conflict in namespace "${meta.namespace}": ${tag} is already registered by unmanaged running job "${other.ID}". Stop or update it via its owning deployment mechanism first.`,
-        );
-      }
-    }
-  }
-}
-
-interface VariableSyncResult {
-  path: string;
-  keyCount: number;
-  status:
-    | "unchanged"
-    | "updated"
-    | "created"
-    | "dry-run-update"
-    | "dry-run-create";
-}
-
-async function syncVariables(
-  meta: DeployJobMeta,
-  nomad: NomadClient,
-  decryptFile: DecryptFileFn,
-  out: (line: string) => void,
-  options: { dryRun?: boolean; quiet?: boolean } = {},
-): Promise<VariableSyncResult[]> {
-  if (meta.variables.length === 0) return [];
-  const results: VariableSyncResult[] = [];
-
-  for (const spec of meta.variables) {
-    const items = await resolveVariableItems(spec, decryptFile);
-    const keyCount = Object.keys(items).length;
-    const existing = await nomad.getVariable(spec.path, meta.namespace);
-
-    if (areVariableItemsEqual(existing?.Items, items)) {
-      results.push({ path: spec.path, keyCount, status: "unchanged" });
-      if (!options.quiet) {
-        out(
-          `[secrets] unchanged ${keyCount} item(s) -> nomad var ${spec.path} (namespace: ${meta.namespace})`,
-        );
-      }
-      continue;
-    }
-
-    if (options.dryRun) {
-      const dryStatus = existing ? "dry-run-update" : "dry-run-create";
-      results.push({ path: spec.path, keyCount, status: dryStatus });
-      if (!options.quiet) {
-        out(
-          `[secrets] dry-run: would ${existing ? "update" : "create"} ${keyCount} item(s) -> nomad var ${spec.path} (namespace: ${meta.namespace})`,
-        );
-      }
-      continue;
-    }
-
-    await nomad.putVariable(spec.path, meta.namespace, items);
-    results.push({
-      path: spec.path,
-      keyCount,
-      status: existing ? "updated" : "created",
-    });
-    if (!options.quiet) {
-      out(
-        `[secrets] synced ${keyCount} item(s) -> nomad var ${spec.path} (namespace: ${meta.namespace})`,
+    for (const tag of routeTags(details ?? undefined)) {
+      if (!desired.has(tag)) continue;
+      const kind =
+        other.Meta?.chips_managed === "true" ? "managed" : "unmanaged";
+      throw new Error(
+        `Route conflict in "${meta.namespace}": ${tag} used by ${kind} job "${other.ID}".`,
       );
     }
   }
-
-  return results;
 }
 
-function allocGroupName(alloc: NomadAllocation): string {
-  if (alloc.TaskGroup) return alloc.TaskGroup;
-  const dot = alloc.Name.indexOf(".");
-  const bracket = alloc.Name.indexOf("[", dot + 1);
-  if (dot >= 0 && bracket > dot) {
-    return alloc.Name.slice(dot + 1, bracket);
+async function syncVars(
+  meta: DeployJobMeta,
+  nomad: NomadClient,
+  decrypt: DecryptFileFn,
+  out: (l: string) => void,
+  opts: { dryRun?: boolean; quiet?: boolean } = {},
+) {
+  const res: Array<{ path: string; keyCount: number; status: string }> = [];
+  for (const spec of meta.variables) {
+    const items = await resolveVariableItems(spec, decrypt);
+    const keyCount = Object.keys(items).length;
+    const prev = await nomad.getVariable(spec.path, meta.namespace);
+    let status: string;
+    if (areVariableItemsEqual(prev?.Items, items)) {
+      status = "unchanged";
+    } else if (opts.dryRun) {
+      status = prev ? "dry-run-update" : "dry-run-create";
+    } else {
+      await nomad.putVariable(spec.path, meta.namespace, items);
+      status = prev ? "updated" : "created";
+    }
+    res.push({ path: spec.path, keyCount, status });
+    if (!opts.quiet)
+      out(
+        `[secrets] ${status} ${keyCount} item(s) -> ${spec.path} (${meta.namespace})`,
+      );
   }
-  return alloc.Name;
+  return res;
 }
 
-function selectTargetAllocations(
+function selectAllocs(
   allocs: NomadAllocation[],
   opts: { group?: string; task?: string; all?: boolean },
   jobId: string,
-  namespace: string,
+  ns: string,
 ): NomadAllocation[] {
-  let candidates = allocs;
-  if (opts.group) {
-    candidates = candidates.filter((a) => allocGroupName(a) === opts.group);
-  }
-  const taskFilter = opts.task;
-  if (taskFilter) {
-    candidates = candidates.filter(
-      (a) => a.TaskStates && Object.hasOwn(a.TaskStates, taskFilter),
+  let list = opts.group
+    ? allocs.filter((a) => allocGroup(a) === opts.group)
+    : allocs;
+  const task = opts.task;
+  if (task)
+    list = list.filter(
+      (a) => a.TaskStates && Object.hasOwn(a.TaskStates, task),
     );
-  }
-  if (candidates.length === 0) {
-    throw new Error(
-      `No matching allocations found for job "${jobId}" in namespace "${namespace}"${opts.group ? ` (group: ${opts.group})` : ""}${opts.task ? ` (task: ${opts.task})` : ""}.`,
-    );
-  }
-
-  // Pick running allocs first, else newest per group.
+  if (list.length === 0)
+    throw new Error(`No matching allocations for "${jobId}" (${ns}).`);
   const byGroup = new Map<string, NomadAllocation[]>();
-  for (const a of candidates) {
-    const g = allocGroupName(a);
-    const list = byGroup.get(g) ?? [];
-    list.push(a);
-    byGroup.set(g, list);
+  for (const a of list) {
+    const g = allocGroup(a);
+    byGroup.set(g, [...(byGroup.get(g) ?? []), a]);
   }
-
-  const bestPerGroup: NomadAllocation[] = [];
-  for (const groupAllocs of byGroup.values()) {
-    const sorted = [...groupAllocs].sort(
-      (a, b) => (b.CreateTime ?? 0) - (a.CreateTime ?? 0),
-    );
-    const running = sorted.find((a) => a.ClientStatus === "running");
-    const chosen = running ?? sorted[0];
-    if (chosen) {
-      bestPerGroup.push(chosen);
-    }
-  }
-
-  if (opts.all) {
-    return bestPerGroup;
-  }
-
-  const runningFirst = bestPerGroup.find((a) => a.ClientStatus === "running");
-  const fallback = bestPerGroup[0];
-  if (runningFirst) return [runningFirst];
-  if (fallback) return [fallback];
-  return [];
+  const best = [...byGroup.values()]
+    .map((g) => {
+      const s = [...g].sort(
+        (a, b) => (b.CreateTime ?? 0) - (a.CreateTime ?? 0),
+      );
+      return s.find((a) => a.ClientStatus === "running") ?? s[0];
+    })
+    .filter((a): a is NomadAllocation => Boolean(a));
+  if (opts.all) return best;
+  const one = best.find((a) => a.ClientStatus === "running") ?? best[0];
+  return one ? [one] : [];
 }
 
-function printUrls(urls: DeployUrl[], out: (line: string) => void): void {
+function printUrls(urls: DeployUrl[], out: (l: string) => void) {
   if (urls.length === 0) return;
-  const width = Math.max(...urls.map((u) => u.label.length)) + 2;
+  const w = Math.max(...urls.map((u) => u.label.length)) + 2;
   out("");
-  for (const { label, url } of urls) {
-    out(`  ${`${label}:`.padEnd(width)} ${url}`);
-  }
+  for (const { label, url } of urls) out(`  ${`${label}:`.padEnd(w)} ${url}`);
 }
 
 export async function runDeployCli(
@@ -407,620 +204,376 @@ export async function runDeployCli(
   deps: DeployRuntimeDeps = {},
 ): Promise<number> {
   const opts = parseArgs(argv);
-  const out = deps.stdout ?? ((line: string) => console.log(line));
-  const err = deps.stderr ?? ((line: string) => console.error(line));
+  const out = deps.stdout ?? ((l: string) => console.log(l));
+  const err = deps.stderr ?? ((l: string) => console.error(l));
   const env = deps.env ?? process.env;
-  const cwd = deps.cwd ?? process.cwd();
-
+  const json = (v: unknown) => {
+    out(JSON.stringify(v, null, 2));
+    return 0;
+  };
   if (opts.command === "help") {
     out(USAGE.trimEnd());
     return 0;
   }
 
-  const addr = requireNomadAddr(opts, env);
-  const namespace = resolveNamespace(opts, env);
+  const addr = opts.nomadAddr ?? env.NOMAD_ADDR;
+  if (!addr) throw new Error("Set NOMAD_ADDR or pass --nomad-addr <url>.");
+  const ns = opts.namespace ?? env.NOMAD_NAMESPACE ?? "default";
   const region = opts.region ?? env.NOMAD_REGION;
   const tls = readTlsConfigFromEnv(env);
-  const authMethod = opts.authMethod ?? env.DEPLOY_AUTH_METHOD ?? "none";
-
   const token = await resolveNomadToken({
     explicitToken: opts.nomadToken ?? env.NOMAD_TOKEN,
-    authMethod,
+    authMethod: opts.authMethod ?? env.DEPLOY_AUTH_METHOD ?? "none",
     nomadAddr: addr,
     tokenCache: env.NOMAD_TOKEN_CACHE,
     fetchImpl: deps.fetchImpl,
     tls,
   });
+  const nomad = deps.nomadFactory
+    ? deps.nomadFactory(addr, token)
+    : new NomadClient({ addr, token, region, tls, fetchImpl: deps.fetchImpl });
 
-  const nomadFactory =
-    deps.nomadFactory ??
-    ((nomadAddr: string, nomadToken?: string) =>
-      new NomadClient({
-        addr: nomadAddr,
-        token: nomadToken,
-        region,
-        tls,
-        fetchImpl: deps.fetchImpl,
-      }));
-  const nomad = nomadFactory(addr, token);
-
-  // Zero-eval `ls`
   if (opts.command === "ls") {
-    const jobs = await nomad.listJobs(namespace);
+    const jobs = await nomad.listJobs(ns);
     const list = opts.all
       ? jobs
       : jobs.filter((j) => j.Meta?.chips_managed === "true");
-
-    if (opts.json) {
-      out(JSON.stringify(list, null, 2));
-      return 0;
-    }
+    if (opts.json) return json(list);
     if (list.length === 0) {
       out(
         opts.all
-          ? `No jobs found in namespace "${namespace}".`
-          : `No nix-chips managed jobs found in namespace "${namespace}". Pass --all to include unmanaged jobs.`,
+          ? `No jobs in "${ns}".`
+          : `No managed jobs in "${ns}". Pass --all for unmanaged.`,
       );
       return 0;
     }
-    for (const job of list) {
-      const urls = parseUrlsMeta(job.Meta);
-      const rev = job.Meta?.chips_rev ? ` (${job.Meta.chips_rev})` : "";
-      const primaryUrl = urls[0]?.url ? `  ${urls[0].url}` : "";
-      out(`${job.ID.padEnd(32)} ${job.Status.padEnd(10)}${rev}${primaryUrl}`);
+    for (const j of list) {
+      const u = parseMeta<DeployUrl>(j.Meta?.chips_urls)[0]?.url;
+      const rev = j.Meta?.chips_rev ? ` (${j.Meta.chips_rev})` : "";
+      out(
+        `${j.ID.padEnd(32)} ${j.Status.padEnd(10)}${rev}${u ? `  ${u}` : ""}`,
+      );
     }
     return 0;
   }
 
-  const workspace = deps.workspace ?? detectWorkspaceInfo(cwd);
-  const envSlug = inferEnvSlug(opts.env, workspace);
+  const ws = deps.workspace ?? detectWorkspaceInfo(deps.cwd ?? process.cwd());
+  const envSlug = inferEnvSlug(opts.env, ws);
   const jobFilter = opts.job ?? env.DEPLOY_JOB;
 
-  // Zero-eval subcommands (`open`, `rm`, `status`, `endpoints`, `logs`, `exec`)
-  if (
-    opts.command === "open" ||
-    opts.command === "rm" ||
-    opts.command === "status" ||
-    opts.command === "endpoints" ||
-    opts.command === "logs" ||
-    opts.command === "exec"
-  ) {
-    const targetJob = await resolveManagedNomadJob(
+  // Zero-eval subcommands resolved via Nomad Job.Meta
+  if (opts.command !== "run" && opts.command !== "secrets-sync") {
+    const job = await resolveManagedJob(
       nomad,
-      namespace,
+      ns,
       envSlug,
       opts.env,
       jobFilter,
     );
-    const urls = parseUrlsMeta(targetJob.Meta);
+    const urls = parseMeta<DeployUrl>(job.Meta?.chips_urls);
 
     if (opts.command === "open") {
-      const targetUrl = urls[0]?.url;
-      if (!targetUrl) {
-        throw new Error(`Job "${targetJob.ID}" defines no URLs.`);
-      }
-      if (opts.json) {
-        out(
-          JSON.stringify(
-            { jobName: targetJob.ID, url: targetUrl, urls },
-            null,
-            2,
-          ),
-        );
-        return 0;
-      }
-      if (deps.openUrl) {
-        await deps.openUrl(targetUrl);
-      } else {
-        const opener = process.platform === "darwin" ? "open" : "xdg-open";
-        Bun.spawn([opener, targetUrl], { stdout: "ignore", stderr: "ignore" });
-      }
-      out(`Opened ${targetUrl}`);
+      const url = urls[0]?.url;
+      if (!url) throw new Error(`Job "${job.ID}" defines no URLs.`);
+      if (opts.json) return json({ jobName: job.ID, url, urls });
+      if (deps.openUrl) await deps.openUrl(url);
+      else
+        Bun.spawn([process.platform === "darwin" ? "open" : "xdg-open", url], {
+          stdout: "ignore",
+          stderr: "ignore",
+        });
+      out(`Opened ${url}`);
       return 0;
     }
-
     if (opts.command === "rm") {
-      const purgeVars = parsePurgeVarsMeta(targetJob.Meta);
-      if (opts.dryRun) {
-        if (opts.json) {
-          out(
-            JSON.stringify(
-              {
-                dryRun: true,
-                jobName: targetJob.ID,
-                namespace,
-                purgeVariables: purgeVars,
-              },
-              null,
-              2,
-            ),
-          );
-          return 0;
-        }
-        out(
-          `Dry run: would stop and purge job "${targetJob.ID}" (namespace: ${namespace})`,
-        );
-        for (const v of purgeVars) {
-          out(`Dry run: would delete Nomad variable ${v}`);
-        }
-        return 0;
+      const vars = parseMeta<string>(job.Meta?.chips_purge_vars).filter(
+        (v) => typeof v === "string",
+      );
+      if (!opts.dryRun) {
+        await nomad.stopJob(job.ID, ns, true);
+        for (const v of vars) await nomad.deleteVariable(v, ns);
       }
-
-      await nomad.stopJob(targetJob.ID, namespace, true);
-      for (const v of purgeVars) {
-        await nomad.deleteVariable(v, namespace);
-      }
-      if (opts.json) {
-        out(
-          JSON.stringify(
-            {
-              dryRun: false,
-              jobName: targetJob.ID,
-              namespace,
-              purgedVariables: purgeVars,
-            },
-            null,
-            2,
-          ),
-        );
-        return 0;
-      }
-      out(`Stopped and purged job "${targetJob.ID}" (namespace: ${namespace})`);
-      for (const v of purgeVars) {
-        out(`Deleted Nomad variable ${v}`);
-      }
-      return 0;
-    }
-
-    if (opts.command === "status") {
-      const allocs = await nomad.getJobAllocations(targetJob.ID, namespace);
-      const filteredAllocs = opts.group
-        ? allocs.filter((a) => allocGroupName(a) === opts.group)
-        : allocs;
-      if (opts.json) {
-        out(
-          JSON.stringify(
-            {
-              job: targetJob,
-              urls,
-              allocations: filteredAllocs,
-            },
-            null,
-            2,
-          ),
-        );
-        return 0;
-      }
+      if (opts.json)
+        return json({
+          dryRun: opts.dryRun,
+          jobName: job.ID,
+          namespace: ns,
+          ...(opts.dryRun
+            ? { purgeVariables: vars }
+            : { purgedVariables: vars }),
+        });
       out(
-        `${targetJob.ID}  status=${targetJob.Status}  namespace=${namespace}${targetJob.Meta?.chips_rev ? `  rev=${targetJob.Meta.chips_rev}` : ""}`,
+        `${opts.dryRun ? "Dry run: would purge" : "Purged"} "${job.ID}" (${ns})`,
       );
-      if (filteredAllocs.length === 0) {
-        out("  (no allocations)");
-      } else {
-        for (const alloc of filteredAllocs) {
-          const group = allocGroupName(alloc);
-          out(
-            `  alloc ${alloc.ID.slice(0, 8)} [${group}] client=${alloc.ClientStatus} desired=${alloc.DesiredStatus}`,
-          );
-          for (const [tName, tState] of Object.entries(
-            alloc.TaskStates ?? {},
-          )) {
-            out(
-              `    task ${tName}: ${tState.State}${tState.Failed ? " (FAILED)" : ""}`,
-            );
-          }
+      for (const v of vars)
+        out(`${opts.dryRun ? "Dry run: would delete" : "Deleted"} var ${v}`);
+      return 0;
+    }
+    if (opts.command === "status") {
+      const all = await nomad.getJobAllocations(job.ID, ns);
+      const allocs = opts.group
+        ? all.filter((a) => allocGroup(a) === opts.group)
+        : all;
+      if (opts.json) return json({ job, urls, allocations: allocs });
+      out(`${job.ID}  status=${job.Status}  namespace=${ns}`);
+      for (const a of allocs) {
+        out(
+          `  alloc ${a.ID.slice(0, 8)} [${allocGroup(a)}] ${a.ClientStatus}/${a.DesiredStatus}`,
+        );
+        for (const [t, s] of Object.entries(a.TaskStates ?? {})) {
+          out(`    task ${t}: ${s.State}${s.Failed ? " (FAILED)" : ""}`);
         }
       }
       printUrls(urls, out);
       return 0;
     }
-
     if (opts.command === "endpoints") {
-      const registrations = await nomad.getJobServices(targetJob.ID, namespace);
-      if (opts.json) {
-        out(
-          JSON.stringify(
-            {
-              jobName: targetJob.ID,
-              namespace,
-              env: targetJob.Meta?.chips_env ?? envSlug,
-              urls,
-              endpoints: registrations.map((r) => ({
-                service: r.ServiceName,
-                address: r.Address,
-                port: r.Port,
-                tags: r.Tags ?? [],
-                allocId: r.AllocID ?? null,
-              })),
-            },
-            null,
-            2,
-          ),
-        );
-        return 0;
-      }
-      if (registrations.length === 0) {
-        out(
-          `No registered services found for job "${targetJob.ID}" (namespace: ${namespace}).`,
-        );
-      } else {
-        for (const svc of registrations) {
-          out(`${svc.ServiceName.padEnd(32)} ${svc.Address}:${svc.Port}`);
-        }
-      }
+      const regs = await nomad.getJobServices(job.ID, ns);
+      const endpoints = regs.map((r) => ({
+        service: r.ServiceName,
+        address: r.Address,
+        port: r.Port,
+        tags: r.Tags ?? [],
+        allocId: r.AllocID ?? null,
+      }));
+      if (opts.json)
+        return json({
+          jobName: job.ID,
+          namespace: ns,
+          env: job.Meta?.chips_env ?? envSlug,
+          urls,
+          endpoints,
+        });
+      for (const s of regs)
+        out(`${s.ServiceName.padEnd(32)} ${s.Address}:${s.Port}`);
       printUrls(urls, out);
       return 0;
     }
 
+    const allocs = await nomad.getJobAllocations(job.ID, ns);
+    const sel = selectAllocs(
+      allocs,
+      {
+        group: opts.group,
+        task: opts.task,
+        all: opts.command === "logs" && opts.all,
+      },
+      job.ID,
+      ns,
+    );
     if (opts.command === "logs") {
-      const allocs = await nomad.getJobAllocations(targetJob.ID, namespace);
-      const selected = selectTargetAllocations(
-        allocs,
-        { group: opts.group, task: opts.task, all: opts.all },
-        targetJob.ID,
-        namespace,
-      );
-      const writeChunk =
-        deps.onLogChunk ?? ((chunk: string) => process.stdout.write(chunk));
-
-      if (opts.all) {
-        const tasksToStream: Array<{ alloc: NomadAllocation; task: string }> =
-          [];
-        for (const alloc of selected) {
-          const names = opts.task
-            ? [opts.task]
-            : Object.keys(alloc.TaskStates ?? {});
-          for (const t of names) {
-            tasksToStream.push({ alloc, task: t });
-          }
-        }
-        if (tasksToStream.length === 0) {
-          throw new Error(`No tasks found for job "${targetJob.ID}".`);
-        }
-        const multi = tasksToStream.length > 1;
-        await Promise.all(
-          tasksToStream.map(({ alloc, task }) => {
-            const prefix = `[${allocGroupName(alloc)}/${task}] `;
-            return nomad.readTaskLogs(alloc.ID, task, {
-              stderr: opts.stderr,
-              follow: opts.follow,
-              onChunk: (chunk) => {
-                if (!multi) {
-                  writeChunk(chunk);
-                  return;
-                }
-                const prefixed = chunk
-                  .split(/(?<=\n)/)
-                  .map((line) => (line.length > 0 ? `${prefix}${line}` : line))
-                  .join("");
-                writeChunk(prefixed);
-              },
-            });
-          }),
+      const write = deps.onLogChunk ?? ((c: string) => process.stdout.write(c));
+      const targets = sel.flatMap((alloc) => {
+        const ks = Object.keys(alloc.TaskStates ?? {});
+        return (opts.task ? [opts.task] : opts.all ? ks : ks.slice(0, 1)).map(
+          (task) => ({ alloc, task }),
         );
-        return 0;
-      }
-
-      const active = selected[0];
-      if (!active) {
-        throw new Error(
-          `No matching allocations found for job "${targetJob.ID}".`,
-        );
-      }
-      const taskName =
-        opts.task ?? Object.keys(active.TaskStates ?? {})[0] ?? undefined;
-      if (!taskName) {
-        throw new Error(`Allocation ${active.ID.slice(0, 8)} has no tasks.`);
-      }
-      await nomad.readTaskLogs(active.ID, taskName, {
-        stderr: opts.stderr,
-        follow: opts.follow,
-        onChunk: writeChunk,
       });
+      if (targets.length === 0) throw new Error(`No tasks for "${job.ID}".`);
+      const multi = opts.all && targets.length > 1;
+      await Promise.all(
+        targets.map(({ alloc, task }) => {
+          const pfx = `[${allocGroup(alloc)}/${task}] `;
+          return nomad.readTaskLogs(alloc.ID, task, {
+            stderr: opts.stderr,
+            follow: opts.follow,
+            onChunk: (c) =>
+              write(
+                multi
+                  ? c
+                      .split(/(?<=\n)/)
+                      .map((l) => (l ? `${pfx}${l}` : l))
+                      .join("")
+                  : c,
+              ),
+          });
+        }),
+      );
       return 0;
     }
-
-    // `deploy exec`
-    if (opts.execCommand.length === 0) {
-      throw new Error(
-        "Missing command after --. Usage: deploy exec [env] [--task <name>] [--group <name>] -- <cmd...>",
-      );
-    }
-    const allocs = await nomad.getJobAllocations(targetJob.ID, namespace);
-    const selected = selectTargetAllocations(
-      allocs,
-      { group: opts.group, task: opts.task, all: false },
-      targetJob.ID,
-      namespace,
-    );
-    const active = selected[0];
-    if (!active) {
-      throw new Error(
-        `No matching allocations found for job "${targetJob.ID}".`,
-      );
-    }
-    const taskName =
-      opts.task ?? Object.keys(active.TaskStates ?? {})[0] ?? undefined;
-    if (!taskName) {
-      throw new Error(`Allocation ${active.ID.slice(0, 8)} has no tasks.`);
-    }
+    if (opts.execCommand.length === 0)
+      throw new Error("Missing command after --.");
+    const active = sel[0];
+    const taskName = active
+      ? (opts.task ?? Object.keys(active.TaskStates ?? {})[0])
+      : undefined;
+    if (!active || !taskName)
+      throw new Error(`No matching task in "${job.ID}".`);
     return await nomad.execInAllocation(
       active.ID,
       taskName,
       opts.execCommand,
-      namespace,
+      ns,
       deps.onExecOutput,
     );
   }
 
-  // 1-eval paths: `secrets sync` and `deploy` (`run`)
-  const hostSystem = deps.hostSystem ?? detectHostSystem();
+  // 1-eval paths: `secrets sync` and `deploy`
+  const hostSys = deps.hostSystem ?? detectHostSystem();
   const nix = deps.nix ?? createNixRunner();
-  const flakeRef = resolveFlakeRef(
-    opts.flake,
-    env.DEPLOY_FLAKE,
-    workspace.root,
-  );
-  const nixEnv = buildNixEnv(
-    opts,
-    env,
-    workspace,
+  const flakeRef = resolveFlakeRef(opts.flake, env.DEPLOY_FLAKE, ws.root);
+  const nixEnv: NixDeployEnv = {
+    NIX_CHIPS_DEPLOY_ENV: envSlug,
+    NIX_CHIPS_DEPLOY_NAMESPACE: ns,
+    NIX_CHIPS_DEPLOY_BASE_DOMAIN:
+      opts.baseDomain ?? env.DEPLOY_BASE_DOMAIN ?? "preview.example.com",
+    NIX_CHIPS_DEPLOY_SRC:
+      opts.src ?? (/^(github:|git\+|flake:)/.test(flakeRef) ? "" : ws.root),
+    NIX_CHIPS_DEPLOY_TARGET_SYSTEM:
+      opts.targetSystem ?? env.DEPLOY_TARGET_SYSTEM ?? "x86_64-linux",
+    NIX_CHIPS_DEPLOY_REV: ws.rev,
+  };
+  const { jobAttr, meta } = await nix.evalJob(
     flakeRef,
-    envSlug,
-    namespace,
-  );
-
-  const { jobAttr, meta } = await resolveSingleJob(
-    nix,
-    flakeRef,
-    hostSystem,
-    opts.job,
+    hostSys,
     jobFilter,
     nixEnv,
   );
-
-  const decryptFile =
+  const decrypt =
     deps.decryptFile ??
     createArcanumDecryptor(opts.arcanumIdentity ?? env.ARCANUM_IDENTITY);
 
   if (opts.command === "secrets-sync") {
-    if (meta.variables.length === 0) {
-      if (opts.json) {
-        out(
-          JSON.stringify(
-            { jobName: meta.jobName, namespace: meta.namespace, results: [] },
-            null,
-            2,
-          ),
-        );
-      } else {
-        out(
-          `Job "${meta.jobName}" declares no Arcanum-backed Nomad variables.`,
-        );
-      }
-      return 0;
-    }
-    const results = await syncVariables(meta, nomad, decryptFile, out, {
+    const results = await syncVars(meta, nomad, decrypt, out, {
       dryRun: opts.dryRun,
       quiet: opts.json,
     });
-    if (opts.json) {
-      out(
-        JSON.stringify(
-          {
-            dryRun: opts.dryRun,
-            jobName: meta.jobName,
-            namespace: meta.namespace,
-            results,
-          },
-          null,
-          2,
-        ),
-      );
-    }
+    if (opts.json)
+      return json({
+        dryRun: opts.dryRun,
+        jobName: meta.jobName,
+        namespace: meta.namespace,
+        results,
+      });
+    if (results.length === 0)
+      out(`Job "${meta.jobName}" declares no variables.`);
     return 0;
   }
 
-  // Default command: `deploy` (`run`)
-  const startedAt = Date.now();
-  const targetHost =
+  const t0 = Date.now();
+  const host =
     opts.targetHost ?? env.DEPLOY_TARGET_HOST ?? meta.targetHost ?? null;
-  const localArtifactNames = Object.keys(meta.localArtifacts);
-  const localDerivations =
+  const localNames = Object.keys(meta.localArtifacts);
+  const localDrvs =
     meta.localDerivations ??
     Object.values(meta.localArtifacts).filter((d) => Boolean(d.drvPath));
-  const localDrvPaths = localDerivations
+  const localDrvPaths = localDrvs
     .map((d) => d.drvPath)
     .filter((p): p is string => Boolean(p));
-  const localStorePaths = [
+  const localStores = [
     ...new Set([
-      ...Object.values(meta.localArtifacts)
-        .map((d) => d.storePath)
-        .filter((p): p is string => Boolean(p)),
-      ...localDerivations
+      ...[...Object.values(meta.localArtifacts), ...localDrvs]
         .map((d) => d.storePath)
         .filter((p): p is string => Boolean(p)),
       ...(meta.localPaths ?? []).map((p) => p.storePath),
     ]),
   ];
-  const targetAttrs = meta.targetDerivations.map((d) => d.attr);
 
+  await checkRouteConflicts(nomad, meta);
   if (opts.dryRun) {
-    await checkRouteConflicts(nomad, meta);
     const plan = await nomad.planJob(meta.job, meta.namespace);
-    if (opts.json) {
-      out(JSON.stringify({ dryRun: true, meta, plan }, null, 2));
-      return 0;
-    }
-    out(`Dry run for ${meta.jobName} (namespace: ${meta.namespace})`);
-    out(`  flake:            ${flakeRef}#${jobAttr}`);
-    out(`  target host:      ${targetHost ?? "(local / none)"}`);
-    out(`  local artifacts:  ${localArtifactNames.join(", ") || "(none)"}`);
-    out(`  target packages:  ${targetAttrs.length}`);
+    if (opts.json) return json({ dryRun: true, meta, plan });
     out(
-      `  nomad variables:  ${meta.variables.map((v) => v.path).join(", ") || "(none)"}`,
+      `Dry run: ${meta.jobName} (${meta.namespace}) diff=${plan.Diff?.Type ?? "unknown"}`,
     );
-    out(`  nomad plan diff:  ${plan.Diff?.Type ?? "unknown"}`);
     printUrls(meta.urls, out);
     return 0;
   }
 
-  // Pre-flight route conflict check before building or mutating secrets.
-  await checkRouteConflicts(nomad, meta);
-
-  if (!opts.json) {
-    out(
-      `Deploying ${meta.jobName} (env: ${meta.env}, namespace: ${meta.namespace})`,
-    );
-  }
-
-  // Phase 1: Build local artifacts, copy to targetHost, and realize target packages BEFORE mutating secrets.
-  const buildTasks: Promise<void>[] = [];
-
   if (!opts.skipBuild) {
-    const hasLocalDrvs =
-      localDrvPaths.length > 0 || localArtifactNames.length > 0;
-    const hasLocalCopy = Boolean(targetHost && localStorePaths.length > 0);
-    if (hasLocalDrvs || hasLocalCopy) {
-      buildTasks.push(
+    const tasks: Promise<void>[] = [];
+    const hasLocal = localDrvPaths.length > 0 || localNames.length > 0;
+    if (hasLocal || (host && localStores.length > 0)) {
+      tasks.push(
         (async () => {
-          if (hasLocalDrvs) {
-            if (!opts.json) {
-              out(
-                `[build:local] building ${localArtifactNames.join(", ") || `${localDrvPaths.length} derivation(s)`} on ${hostSystem}...`,
-              );
-            }
-            await nix.buildLocalArtifacts(
+          if (hasLocal)
+            await nix.buildLocal(
               flakeRef,
-              hostSystem,
+              hostSys,
               jobAttr,
-              localArtifactNames,
+              localNames,
               nixEnv,
               localDrvPaths,
             );
-          }
-          if (targetHost && localStorePaths.length > 0) {
-            if (!opts.json) {
-              out(
-                `[copy] pushing ${localStorePaths.length} output path(s) -> ${targetHost}...`,
-              );
-            }
-            await nix.copyPathsToTarget(targetHost, localStorePaths);
-          }
+          if (host && localStores.length > 0)
+            await nix.copyToTarget(host, localStores);
         })(),
       );
     }
-
-    if (meta.targetDerivations.length > 0 && targetHost) {
-      buildTasks.push(
+    if (meta.targetDerivations.length > 0 && host) {
+      tasks.push(
         (async () => {
-          let missing = meta.targetDerivations;
+          let miss = meta.targetDerivations;
           if (nix.findMissingTargetPaths) {
-            const knownPaths = meta.targetDerivations
+            const known = miss
               .map((d) => d.storePath)
               .filter((p): p is string => Boolean(p));
-            if (knownPaths.length > 0) {
-              const missingSet = new Set(
-                await nix.findMissingTargetPaths(targetHost, knownPaths),
-              );
-              missing = meta.targetDerivations.filter(
-                (d) => !d.storePath || missingSet.has(d.storePath),
-              );
+            if (known.length > 0) {
+              const s = new Set(await nix.findMissingTargetPaths(host, known));
+              miss = miss.filter((d) => !d.storePath || s.has(d.storePath));
             }
           }
-          if (missing.length === 0) {
-            if (!opts.json) {
-              out(
-                `[build:target] ${meta.targetDerivations.length} ${meta.targetSystem} package(s) already present on ${targetHost}`,
-              );
-            }
-            return;
-          }
-          const missingAttrs = missing.map((d) => d.attr);
-          const missingDrvs = missing
+          if (miss.length === 0) return;
+          const drvs = miss
             .map((d) => d.drvPath)
             .filter((p): p is string => Boolean(p));
-          if (!opts.json) {
-            out(
-              `[build:target] realizing ${missing.length} ${meta.targetSystem} package(s) on ${targetHost}...`,
-            );
-          }
-          await nix.realizeTargetPackages(
+          await nix.realizeTarget(
             flakeRef,
-            hostSystem,
+            hostSys,
             jobAttr,
-            targetHost,
-            missingAttrs,
+            host,
+            miss.map((d) => d.attr),
             nixEnv,
-            missingDrvs,
+            drvs,
           );
         })(),
       );
     }
+    await Promise.all(tasks);
   }
 
-  await Promise.all(buildTasks);
-
-  // Phase 2: Diff-aware secret sync (only after builds succeed).
-  let variableResults: VariableSyncResult[] = [];
+  let variables: Awaited<ReturnType<typeof syncVars>> = [];
   if (!opts.skipSecrets && meta.variables.length > 0) {
     try {
-      variableResults = await syncVariables(meta, nomad, decryptFile, out, {
+      variables = await syncVars(meta, nomad, decrypt, out, {
         quiet: opts.json,
       });
     } finally {
-      decryptFile.clear?.();
+      decrypt.clear?.();
     }
   }
 
-  // Phase 3: Submit Nomad job and wait for health.
-  if (!opts.json) {
-    out(`[nomad] submitting job ${meta.jobName}...`);
-  }
   const runRes = await nomad.runJob(meta.job, meta.namespace);
-  if (runRes.Warnings) {
-    err(`[nomad] warning: ${runRes.Warnings}`);
-  }
-
+  if (runRes.Warnings) err(`[nomad] warning: ${runRes.Warnings}`);
   if (!opts.noWait) {
     await nomad.waitForDeployment(meta.jobName, runRes.EvalID, meta.namespace, {
-      onEvent: opts.json ? undefined : (line) => out(line),
+      onEvent: opts.json ? undefined : out,
     });
   }
 
-  const elapsedMs = Date.now() - startedAt;
+  const elapsedMs = Date.now() - t0;
   if (opts.json) {
-    out(
-      JSON.stringify(
-        {
-          jobName: meta.jobName,
-          app: meta.app,
-          env: meta.env,
-          namespace: meta.namespace,
-          evalId: runRes.EvalID,
-          urls: meta.urls,
-          variables: variableResults,
-          elapsedMs,
-        },
-        null,
-        2,
-      ),
-    );
-    return 0;
+    return json({
+      jobName: meta.jobName,
+      app: meta.app,
+      env: meta.env,
+      namespace: meta.namespace,
+      evalId: runRes.EvalID,
+      urls: meta.urls,
+      variables,
+      elapsedMs,
+    });
   }
-
-  const elapsedSec = (elapsedMs / 1000).toFixed(1);
   printUrls(meta.urls, out);
-  out(`\nDone in ${elapsedSec}s.`);
+  out(`\nDone in ${(elapsedMs / 1000).toFixed(1)}s.`);
   return 0;
 }
 
 if (import.meta.main) {
   runDeployCli(process.argv.slice(2))
-    .then((code) => process.exit(code))
-    .catch((error: unknown) => {
-      const msg = error instanceof Error ? error.message : String(error);
-      console.error(`deploy: ${msg}`);
+    .then((c) => process.exit(c))
+    .catch((e: unknown) => {
+      console.error(`deploy: ${e instanceof Error ? e.message : String(e)}`);
       process.exit(1);
     });
 }

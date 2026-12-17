@@ -4,70 +4,35 @@
   config,
   ...
 }: let
-  inherit
-    (lib)
-    getExe
-    mkDefault
-    mkEnableOption
-    mkIf
-    mkOption
-    mkPackageOption
-    types
-    ;
-
+  inherit (import ./_helpers.nix lib) ifThen opt urlScheme;
   cfg = config.services.imgproxy;
   domain = "imgproxy.${config.project.domainSuffix}";
-
-  schema =
-    if config.project.proxy == "haproxy" && config.services.haproxy.frontends.https.enable
-    then "https"
-    else if config.project.proxy == "traefik" && config.services.traefik.enableHttps
-    then "https"
-    else if config.project.proxy == "none" && config.programs.lego.enable
-    then "https"
-    else "http";
-
-  baseUri =
-    if config.project.proxy == "none"
-    then "${schema}://${config.project.address}:${toString cfg.port}"
-    else "${schema}://${domain}";
+  addr = "${config.project.address}:${toString cfg.port}";
 in {
-  options = with types; {
-    services.imgproxy = {
-      enable = mkEnableOption "Enable Imgproxy server.";
-      package = mkPackageOption pkgs "imgproxy" {};
-      port = mkOption {
-        type = port;
-        default = 18080;
-        description = "Port to run Imgproxy server on.";
-      };
-    };
+  options.services.imgproxy = with lib.types; {
+    enable = lib.mkEnableOption "Imgproxy server";
+    package = lib.mkPackageOption pkgs "imgproxy" {};
+    port = opt port 18080;
   };
-
-  config = mkIf cfg.enable {
+  config = lib.mkIf cfg.enable {
     services.managed.imgproxy = {
       enable = true;
-      command = getExe cfg.package;
+      command = lib.getExe cfg.package;
       workingDirectory = config.dir.project;
       ports.http = cfg.port;
-      env = {
-        IMGPROXY_BIND = "${config.project.address}:${toString cfg.port}";
-      };
-      readiness.tcp = "${config.project.address}:${toString cfg.port}";
+      env.IMGPROXY_BIND = addr;
+      readiness.tcp = addr;
       routes = [
         {
           host = domain;
           port = "http";
         }
       ];
-      runtimeEnv = {
-        IMGPROXY_BASE_URI = baseUri;
-      };
+      runtimeEnv.IMGPROXY_BASE_URI = "${urlScheme config}://${ifThen (config.project.proxy == "none") addr domain}";
     };
-
     devShell.env = {
-      IMGPROXY_PORT = mkDefault (toString cfg.port);
-      IMGPROXY_DOMAIN = mkDefault domain;
+      IMGPROXY_PORT = lib.mkDefault (toString cfg.port);
+      IMGPROXY_DOMAIN = lib.mkDefault domain;
     };
   };
 }

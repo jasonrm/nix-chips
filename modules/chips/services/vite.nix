@@ -3,120 +3,52 @@
   config,
   ...
 }: let
-  inherit
-    (lib)
-    filterAttrs
-    head
-    mapAttrs'
-    mkDefault
-    mkEnableOption
-    mkIf
-    mkMerge
-    mkOption
-    nameValuePair
-    replaceStrings
-    toUpper
-    types
-    ;
-
+  inherit (import ./_helpers.nix lib) ifThen opt urlScheme;
   cfg = config.services.vite;
-  enabledInstances = filterAttrs (_: opts: opts.enable) cfg.instances;
-
-  schema =
-    if config.project.proxy == "haproxy" && config.services.haproxy.frontends.https.enable
-    then "https"
-    else if config.project.proxy == "traefik" && config.services.traefik.enableHttps
-    then "https"
-    else if config.project.proxy == "none" && config.programs.lego.enable
-    then "https"
-    else "http";
-
-  defaultNodePackage =
-    if config.toolchains.nodejs.enable
-    then config.toolchains.nodejs.package
-    else config.programs.nodejs.pkg;
-
-  moduleOptions = {name, ...}: let
-    opts = cfg.instances.${name};
-  in {
-    options = with types; {
-      enable = mkEnableOption "Enable this Vite instance";
-
-      package = mkOption {
-        type = package;
-        default = defaultNodePackage;
-        description = "Node.js package used to run Vite.";
-      };
-
-      domains = mkOption {
-        type = listOf str;
-        default = ["${name}.${config.project.domainSuffix}"];
-        description = "List of domains for this instance.";
-      };
-
-      port = mkOption {
-        type = port;
-        default = 5173;
-        description = "Port to run Vite dev server on.";
-      };
-
-      baseURI = mkOption {
-        type = str;
-        default =
-          if config.project.proxy == "none"
-          then "${schema}://${config.project.address}:${toString opts.port}"
-          else "${schema}://${head opts.domains}";
-        description = "Base URI for the Vite instance.";
-      };
-    };
-  };
+  enabled = lib.filterAttrs (_: o: o.enable) cfg.instances;
+  envKey = n: lib.toUpper (lib.replaceStrings ["-"] ["_"] n);
+  nodePkg = ifThen config.toolchains.nodejs.enable config.toolchains.nodejs.package config.programs.nodejs.pkg;
 in {
-  options = with types; {
-    services.vite = {
-      instances = mkOption {
-        type = attrsOf (submodule moduleOptions);
-        default = {};
-        description = "Vite instances.";
-      };
+  options.services.vite.instances = opt (lib.types.attrsOf (lib.types.submodule ({name, ...}: let
+    o = cfg.instances.${name};
+  in {
+    options = with lib.types; {
+      enable = lib.mkEnableOption "Vite instance ${name}";
+      package = opt package nodePkg;
+      domains = opt (listOf str) ["${name}.${config.project.domainSuffix}"];
+      port = opt port 5173;
+      baseURI = opt str "${urlScheme config}://${ifThen (config.project.proxy == "none") "${config.project.address}:${toString o.port}" (lib.head o.domains)}";
     };
-  };
+  }))) {};
 
-  config = mkIf (enabledInstances != {}) {
-    services.managed =
-      mapAttrs' (
-        name: opts: let
-          sanitizedName = toUpper (replaceStrings ["-"] ["_"] name);
-        in
-          nameValuePair "vite-${name}" {
-            enable = true;
-            command = "${opts.package}/bin/node ./node_modules/vite/bin/vite.js dev --strictPort --host ${config.project.address} --port ${toString opts.port}";
-            workingDirectory = config.dir.project;
-            ports.http = opts.port;
-            readiness.tcp = "${config.project.address}:${toString opts.port}";
-            routes =
-              map (domain: {
-                host = domain;
-                port = "http";
-              })
-              opts.domains;
-            runtimeEnv = {
-              "VITE_BASE_URI_${sanitizedName}" = opts.baseURI;
-              "RESOURCES_BASE_URI_${sanitizedName}" = opts.baseURI;
-            };
-          }
-      )
-      enabledInstances;
-
-    devShell.env = mkMerge (
-      lib.mapAttrsToList (
-        name: opts: let
-          sanitizedName = toUpper (replaceStrings ["-"] ["_"] name);
-        in {
-          "VITE_PORT_${sanitizedName}" = mkDefault (toString opts.port);
-          "VITE_DOMAIN_${sanitizedName}" = mkDefault (head opts.domains);
-        }
-      )
-      enabledInstances
-    );
+  config = lib.mkIf (enabled != {}) {
+    services.managed = lib.mapAttrs' (n: o: let
+      k = envKey n;
+    in
+      lib.nameValuePair "vite-${n}" {
+        enable = true;
+        command = "${o.package}/bin/node ./node_modules/vite/bin/vite.js dev --strictPort --host ${config.project.address} --port ${toString o.port}";
+        workingDirectory = config.dir.project;
+        ports.http = o.port;
+        readiness.tcp = "${config.project.address}:${toString o.port}";
+        routes =
+          map (host: {
+            inherit host;
+            port = "http";
+          })
+          o.domains;
+        runtimeEnv = {
+          "VITE_BASE_URI_${k}" = o.baseURI;
+          "RESOURCES_BASE_URI_${k}" = o.baseURI;
+        };
+      })
+    enabled;
+    devShell.env = lib.mkMerge (lib.mapAttrsToList (n: o: let
+        k = envKey n;
+      in {
+        "VITE_PORT_${k}" = lib.mkDefault (toString o.port);
+        "VITE_DOMAIN_${k}" = lib.mkDefault (lib.head o.domains);
+      })
+      enabled);
   };
 }

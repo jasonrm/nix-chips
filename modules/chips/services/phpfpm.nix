@@ -4,514 +4,140 @@
   config,
   ...
 }: let
-  inherit
-    (lib)
-    any
-    concatMapStringsSep
-    concatStringsSep
-    elem
-    escape
-    escapeShellArg
-    filter
-    filterAttrs
-    flatten
-    generators
-    hasPrefix
-    isAttrs
-    isString
-    listToAttrs
-    mapAttrs
-    mapAttrs'
-    mapAttrsToList
-    mkDefault
-    mkEnableOption
-    mkIf
-    mkOption
-    nameValuePair
-    optionalAttrs
-    optionalString
-    replaceString
-    types
-    unique
-    ;
+  inherit (import ./_helpers.nix lib) ifThen opt;
+  inherit (lib) any concatMapStringsSep concatStringsSep elem escape escapeShellArg filter filterAttrs flatten generators hasPrefix isAttrs isString listToAttrs mapAttrs' mapAttrsToList mkDefault mkEnableOption mkIf mkOption nameValuePair optionalAttrs optionalString replaceString types unique;
 
   cfg = config.services.phpfpm;
   runtimeDir = "${config.dir.data}/phpfpm";
-  reservedEnvKeys = ["CHIPS_PHP_UNSET_KEYS" "CHIPS_CLI_PHP_UNSET_KEYS"];
-  reservedExtraPhpEnvKeys = filter (k: elem k reservedEnvKeys) (builtins.attrNames cfg.extraPhpEnv);
-  reservedPoolPhpEnvEntries = flatten (
-    mapAttrsToList (
-      pool: poolOpts:
-        map (k: "services.phpfpm.pools.${pool}.phpEnv.${builtins.toJSON k}") (
-          filter (k: elem k reservedEnvKeys) (builtins.attrNames poolOpts.phpEnv)
-        )
-    )
-    cfg.pools
-  );
-  reservedPoolInheritEnvEntries = flatten (
-    mapAttrsToList (
-      pool: poolOpts:
-        map (k: "services.phpfpm.pools.${pool}.inheritEnv.${builtins.toJSON k}") (
-          filter (k: elem k reservedEnvKeys) poolOpts.inheritEnv
-        )
-    )
-    cfg.pools
-  );
+  reserved = ["CHIPS_PHP_UNSET_KEYS" "CHIPS_CLI_PHP_UNSET_KEYS"];
+  isRes = k: elem k reserved;
 
-  toStr = value:
-    if true == value
-    then "yes"
-    else if false == value
-    then "no"
-    else if isString value
-    then ''"${replaceString "\n" ''" PHP_EOL "'' (escape ["\"" "\\"] value)}"''
-    else toString value;
+  fmtVal = q: v: ifThen (true == v) "yes" (ifThen (false == v) "no" (ifThen (isString v) ''"${replaceString "\n" ''" PHP_EOL "'' (escape q v)}"'' (toString v)));
+  toStr = fmtVal ["\"" "\\"];
+  toEnvStr = fmtVal ["\"" "\\" "$"];
+  toKV = generators.toKeyValue {mkKeyValue = generators.mkKeyValueDefault {} " = ";};
+  toIni = v: ifThen (isString v) v (toKV (filterAttrs (_: x: x != null) v));
+  poolIni = p: ifThen (isAttrs cfg.phpOptions && isAttrs p.phpOptions) (toIni (cfg.phpOptions // p.phpOptions)) ((optionalString (toIni cfg.phpOptions != "") (toIni cfg.phpOptions + "\n")) + toIni p.phpOptions);
 
-  toEnvStr = value:
-    if true == value
-    then "yes"
-    else if false == value
-    then "no"
-    else if isString value
-    then ''"${replaceString "\n" ''" PHP_EOL "'' (escape ["\"" "\\" "$"] value)}"''
-    else toString value;
-
-  toKeyValue = generators.toKeyValue {
-    mkKeyValue = generators.mkKeyValueDefault {} " = ";
-  };
-
-  toPhpIni = v:
-    if isString v
-    then v
-    else toKeyValue (filterAttrs (_: val: val != null) v);
-
-  poolPhpIni = poolOpts:
-    if isAttrs cfg.phpOptions && isAttrs poolOpts.phpOptions
-    then toPhpIni (cfg.phpOptions // poolOpts.phpOptions)
-    else
-      (optionalString (toPhpIni cfg.phpOptions != "") (toPhpIni cfg.phpOptions + "\n"))
-      + toPhpIni poolOpts.phpOptions;
-
-  phpIni = pool: poolOpts:
+  phpIni = pool: p:
     pkgs.runCommand "php-${pool}.ini" {
-      inherit (poolOpts) phpPackage;
-      phpOptions = poolPhpIni poolOpts;
+      inherit (p) phpPackage;
+      phpOptions = poolIni p;
       preferLocalBuild = true;
       __structuredAttrs = true;
-    } ''
-      (
-        if [ -f "$phpPackage/lib/php.ini" ]; then
-          cat "$phpPackage/lib/php.ini"
-        elif [ -f "$phpPackage/etc/php.ini" ]; then
-          cat "$phpPackage/etc/php.ini"
-        fi
-        printf "\n%s\n" "$phpOptions"
-      ) > $out
-    '';
+    }
+    ''{ [ -f "$phpPackage/lib/php.ini" ] && cat "$phpPackage/lib/php.ini" || [ -f "$phpPackage/etc/php.ini" ] && cat "$phpPackage/etc/php.ini" || true; printf "\n%s\n" "$phpOptions"; } > $out'';
 
-  fpmCfgText = pool: poolOpts: includeEnv: let
-    poolSettings = filterAttrs (_: v: v != "") poolOpts.settings;
-    rawPoolEnv = cfg.extraPhpEnv // (poolOpts.phpEnv or {});
-    emptyPoolEnvKeys = builtins.attrNames (filterAttrs (_: v: v == "") rawPoolEnv);
-    nonEmptyPoolEnv = filterAttrs (_: v: v != "") rawPoolEnv;
-    poolEnv =
-      nonEmptyPoolEnv
-      // optionalAttrs (emptyPoolEnvKeys != [] && !(nonEmptyPoolEnv ? CHIPS_PHP_UNSET_KEYS)) {
-        CHIPS_PHP_UNSET_KEYS = concatStringsSep "," emptyPoolEnvKeys;
-      };
+  fpmCfgText = pool: p: includeEnv: let
+    raw = cfg.extraPhpEnv // (p.phpEnv or {});
+    empties = builtins.attrNames (filterAttrs (_: v: v == "") raw);
+    nonEmpty = filterAttrs (_: v: v != "") raw;
+    env = nonEmpty // optionalAttrs (empties != [] && !(nonEmpty ? CHIPS_PHP_UNSET_KEYS)) {CHIPS_PHP_UNSET_KEYS = concatStringsSep "," empties;};
   in ''
     [global]
     ${concatStringsSep "\n" (mapAttrsToList (n: v: "${n} = ${toStr v}") cfg.settings)}
     ${optionalString (cfg.extraConfig != null) cfg.extraConfig}
-
     [${pool}]
-    ${concatStringsSep "\n" (mapAttrsToList (n: v: "${n} = ${toStr v}") poolSettings)}
-    ${optionalString includeEnv (concatStringsSep "\n" (mapAttrsToList (n: v: "env[${n}] = ${toEnvStr v}") poolEnv))}
-    ${optionalString (poolOpts.extraConfig != null) poolOpts.extraConfig}
+    ${concatStringsSep "\n" (mapAttrsToList (n: v: "${n} = ${toStr v}") (filterAttrs (_: v: v != "") p.settings))}
+    ${optionalString includeEnv (concatStringsSep "\n" (mapAttrsToList (n: v: "env[${n}] = ${toEnvStr v}") env))}
+    ${optionalString (p.extraConfig != null) p.extraConfig}
   '';
 
-  fpmCfgFile = pool: poolOpts:
-    pkgs.writeText "phpfpm-${pool}.conf" (fpmCfgText pool poolOpts true);
-
-  fpmBaseCfgFile = pool: poolOpts:
-    pkgs.writeText "phpfpm-${pool}-base.conf" (fpmCfgText pool poolOpts false);
-
-  phpfpmEnvWrapper = pool: poolOpts: let
-    baseCfg = fpmBaseCfgFile pool poolOpts;
-    iniFile = phpIni pool poolOpts;
-    phpEnvEmptyKeys = builtins.attrNames (filterAttrs (_: v: v == "") poolOpts.phpEnv);
-    phpEnvLines = concatStringsSep "\n" (
-      mapAttrsToList (n: v: "env[${n}] = ${toEnvStr v}") (filterAttrs (_: v: v != "") poolOpts.phpEnv)
-    );
-    extraEnvAssignments = concatStringsSep "\n" (
-      mapAttrsToList (
-        n: v:
-          if v == ""
-          then ''
-            if [ -z "''${__chips_seen_env_file[${escapeShellArg n}]+x}" ]; then
-              __chips_unset_keys_map[${escapeShellArg n}]=1
-            fi
-          ''
-          else ''
-            if [ -z "''${__chips_seen_env_file[${escapeShellArg n}]+x}" ]; then
-              __chips_seen_extra_env[${escapeShellArg n}]=1
-              printf '%s\n' ${escapeShellArg "env[${n}] = ${toEnvStr v}"} >> "$__chips_tmp_conf"
-            fi
-          ''
-      ) (filterAttrs (k: _: !(poolOpts.phpEnv ? ${k})) cfg.extraPhpEnv)
-    );
-    inheritEnvAssignments = concatMapStringsSep "\n" (
-      n: ''
-        if [ -z "''${__chips_skip_php_env[${escapeShellArg n}]+x}" ] && [ -z "''${__chips_seen_env_file[${escapeShellArg n}]+x}" ] && [ -z "''${__chips_unset_keys_map[${escapeShellArg n}]+x}" ] && [ -z "''${__chips_seen_extra_env[${escapeShellArg n}]+x}" ]; then
-          __chips_val="''${__chips_master_env[${escapeShellArg n}]-}"
-          if [ -n "$__chips_val" ]; then
-            __chips_escaped="$__chips_val"
-            __chips_escaped="''${__chips_escaped//\\/\\\\}"
-            __chips_escaped="''${__chips_escaped//\"/\\\"}"
-            __chips_escaped="''${__chips_escaped//\$/\\\$}"
-            __chips_escaped="''${__chips_escaped//$'\n'/\" PHP_EOL \"}"
-            printf 'env[%s] = "%s"\n' ${escapeShellArg n} "$__chips_escaped" >> "$__chips_tmp_conf"
-          fi
-        fi
-      ''
-    ) (filter (n: builtins.match "[A-Za-z_][A-Za-z0-9_]*" n != null && !(elem n reservedEnvKeys)) (unique poolOpts.inheritEnv));
-    skipPhpEnvEntries = concatMapStringsSep "\n" (
-      n: "__chips_skip_php_env[${escapeShellArg n}]=1"
-    ) (builtins.attrNames poolOpts.phpEnv);
-    seedUnsetEntries =
-      concatMapStringsSep "\n" (
-        n: "__chips_unset_keys_map[${escapeShellArg n}]=1"
-      )
-      phpEnvEmptyKeys;
-    envFileArgs = concatMapStringsSep " " (f: escapeShellArg (toString f)) poolOpts.envFiles;
+  envWrapper = pool: p: let
+    baseCfg = pkgs.writeText "phpfpm-${pool}-base.conf" (fpmCfgText pool p false);
+    iniFile = phpIni pool p;
+    peLines = concatStringsSep "\n" (mapAttrsToList (n: v: "env[${n}] = ${toEnvStr v}") (filterAttrs (_: v: v != "") p.phpEnv));
+    exScript = concatStringsSep "\n" (mapAttrsToList (n: v: ifThen (v == "") ''[ -z "''${ef[${escapeShellArg n}]+x}" ] && um[${escapeShellArg n}]=1'' ''[ -z "''${ef[${escapeShellArg n}]+x}" ] && { ex[${escapeShellArg n}]=1; printf '%s\n' ${escapeShellArg "env[${n}] = ${toEnvStr v}"} >> "$tc"; }'') (filterAttrs (k: _: !(p.phpEnv ? ${k})) cfg.extraPhpEnv));
+    inh = filter (n: builtins.match "[A-Za-z_][A-Za-z0-9_]*" n != null && !(isRes n)) (unique p.inheritEnv);
   in
     pkgs.writeShellScript "phpfpm-env-${pool}" ''
       set -euo pipefail
-
-      declare -A __chips_master_env=()
-      while IFS= read -r -d "" __chips_entry; do
-        [[ "$__chips_entry" == *=* ]] || continue
-        __chips_k="''${__chips_entry%%=*}"
-        __chips_v="''${__chips_entry#*=}"
-        __chips_master_env["$__chips_k"]="$__chips_v"
-      done < <(${pkgs.coreutils}/bin/env -0)
-      unset __chips_entry __chips_k __chips_v
-
-      __chips_runtime_dir=${escapeShellArg runtimeDir}
-      __chips_runtime_parent="$(${pkgs.coreutils}/bin/dirname "$__chips_runtime_dir")"
-      __chips_runtime_conf="$__chips_runtime_dir/phpfpm-${pool}.conf"
-
-      __chips_assert_no_symlink() {
-        local __chips_p="$1"
-        local __chips_label="$2"
-        if [ -L "$__chips_p" ]; then
-          echo "phpfpm: refusing symlink $__chips_label: $__chips_p" >&2
-          exit 1
-        fi
-      }
-
-      __chips_assert_no_symlink "$__chips_runtime_dir" "runtimeDir"
-      __chips_assert_no_symlink "$__chips_runtime_parent" "runtimeDir parent"
-      if [ -e "$__chips_runtime_dir" ] && [ ! -d "$__chips_runtime_dir" ]; then
-        echo "phpfpm: runtimeDir exists and is not a directory: $__chips_runtime_dir" >&2
-        exit 1
-      fi
-
-      ${pkgs.coreutils}/bin/mkdir -p "$__chips_runtime_parent"
-      __chips_canon_parent="$(${pkgs.coreutils}/bin/realpath "$__chips_runtime_parent")"
-      umask 077
-      ${pkgs.coreutils}/bin/mkdir -p "$__chips_runtime_dir"
-      __chips_assert_no_symlink "$__chips_runtime_dir" "runtimeDir"
-      __chips_canon_dir="$(${pkgs.coreutils}/bin/realpath "$__chips_runtime_dir")"
-      if [ "$__chips_canon_dir" != "$__chips_canon_parent/$(${pkgs.coreutils}/bin/basename "$__chips_runtime_dir")" ]; then
-        echo "phpfpm: runtimeDir canonical path mismatch ($__chips_canon_dir != $__chips_canon_parent/$(${pkgs.coreutils}/bin/basename "$__chips_runtime_dir"))" >&2
-        exit 1
-      fi
-      ${pkgs.coreutils}/bin/chmod 700 "$__chips_runtime_dir"
-
-      __chips_assert_no_symlink "$__chips_runtime_conf" "runtime config"
-      if [ -e "$__chips_runtime_conf" ] && [ ! -f "$__chips_runtime_conf" ]; then
-        echo "phpfpm: runtime config exists and is not a regular file: $__chips_runtime_conf" >&2
-        exit 1
-      fi
-
-      __chips_tmp_conf="$(${pkgs.coreutils}/bin/mktemp "$__chips_runtime_dir/phpfpm-${pool}.conf.tmp.XXXXXX")"
-      __chips_tmp_env=""
-      trap '${pkgs.coreutils}/bin/rm -f "$__chips_tmp_conf" "$__chips_tmp_env"' EXIT
-
-      ${pkgs.coreutils}/bin/cp ${baseCfg} "$__chips_tmp_conf"
-      ${pkgs.coreutils}/bin/chmod 600 "$__chips_tmp_conf"
-      printf '\n' >> "$__chips_tmp_conf"
-
-      ${optionalString (phpEnvLines != "") ''
-        printf '%s\n' ${escapeShellArg phpEnvLines} >> "$__chips_tmp_conf"
+      declare -A m=() sk=() ef=() ex=() um=()
+      while IFS= read -r -d "" e; do [[ "$e" == *=* ]] && m["''${e%%=*}"]="''${e#*=}"; done < <(${pkgs.coreutils}/bin/env -0)
+      emit() { local v="$2"; v="''${v//\\/\\\\}"; v="''${v//\"/\\\"}"; v="''${v//\$/\\\$}"; v="''${v//$'\n'/\" PHP_EOL \"}"; printf 'env[%s] = "%s"\n' "$1" "$v" >> "$tc"; }
+      umask 077; rd=${escapeShellArg runtimeDir}; rc="$rd/phpfpm-${pool}.conf"
+      ${pkgs.coreutils}/bin/mkdir -p "$rd" && ${pkgs.coreutils}/bin/chmod 700 "$rd"
+      tc="$(${pkgs.coreutils}/bin/mktemp "$rc.tmp.XXXXXX")" te=""
+      trap '${pkgs.coreutils}/bin/rm -f "$tc" "$te"' EXIT
+      ${pkgs.coreutils}/bin/cp ${baseCfg} "$tc" && ${pkgs.coreutils}/bin/chmod 600 "$tc"
+      printf '\n%s\n' ${escapeShellArg peLines} >> "$tc"
+      ${concatMapStringsSep "\n" (n: "sk[${escapeShellArg n}]=1") (builtins.attrNames p.phpEnv)}
+      ${concatMapStringsSep "\n" (n: "um[${escapeShellArg n}]=1") (builtins.attrNames (filterAttrs (_: v: v == "") p.phpEnv))}
+      ${optionalString (p.envFiles != []) ''
+        te="$(${pkgs.coreutils}/bin/mktemp "$rd/phpfpm-${pool}.env.tmp.XXXXXX")"
+        ${pkgs.coreutils}/bin/env -i ${pkgs.bash}/bin/bash -c 'set -e; unset PWD OLDPWD _ PATH; for f in "$@"; do [[ "$f" != */* ]] && f="./$f"; [ -f "$f" ] && { set -a; { source "$f"; } >&2; set +a; }; done; exec ${pkgs.coreutils}/bin/env -u SHLVL -0' _ ${concatMapStringsSep " " (f: escapeShellArg (toString f)) p.envFiles} > "$te"
+        while IFS= read -r -d "" e; do
+          [[ "$e" == *=* ]] || continue; k="''${e%%=*}"; v="''${e#*=}"
+          [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [[ "$k" != CHIPS_PHP_UNSET_KEYS && "$k" != CHIPS_CLI_PHP_UNSET_KEYS ]] || continue
+          ef["$k"]=1; [ -n "''${sk[$k]+x}" ] && continue
+          if [ -z "$v" ]; then um["$k"]=1; else emit "$k" "$v"; fi
+        done < "$te"
       ''}
-
-      declare -A __chips_skip_php_env=()
-      ${skipPhpEnvEntries}
-      declare -A __chips_seen_env_file=()
-      declare -A __chips_seen_extra_env=()
-      declare -A __chips_unset_keys_map=()
-      ${seedUnsetEntries}
-
-      ${optionalString (poolOpts.envFiles != []) ''
-        __chips_tmp_env="$(${pkgs.coreutils}/bin/mktemp "$__chips_runtime_dir/phpfpm-${pool}.env.tmp.XXXXXX")"
-        ${pkgs.coreutils}/bin/env -i ${pkgs.bash}/bin/bash -c '
-          set -e
-          unset PWD OLDPWD _ PATH
-          while [ "$#" -gt 0 ]; do
-            if [[ "$1" != */* ]]; then
-              if [ -f "./$1" ]; then
-                set -a
-                { source "./$1"; } >&2
-                set +a
-              fi
-            elif [ -f "$1" ]; then
-              set -a
-              { source "$1"; } >&2
-              set +a
-            fi
-            shift
-          done
-          exec ${pkgs.coreutils}/bin/env -u SHLVL -0
-        ' _ ${envFileArgs} > "$__chips_tmp_env"
-
-        while IFS= read -r -d "" __chips_entry; do
-          [[ "$__chips_entry" == *=* ]] || continue
-          __chips_key="''${__chips_entry%%=*}"
-          __chips_val="''${__chips_entry#*=}"
-          [[ "$__chips_key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-          [[ "$__chips_key" == CHIPS_PHP_UNSET_KEYS || "$__chips_key" == CHIPS_CLI_PHP_UNSET_KEYS ]] && continue
-          __chips_seen_env_file["$__chips_key"]=1
-          if [ -n "''${__chips_skip_php_env[$__chips_key]+x}" ]; then
-            continue
-          fi
-          if [ -z "$__chips_val" ]; then
-            __chips_unset_keys_map["$__chips_key"]=1
-            continue
-          fi
-          __chips_escaped="$__chips_val"
-          __chips_escaped="''${__chips_escaped//\\/\\\\}"
-          __chips_escaped="''${__chips_escaped//\"/\\\"}"
-          __chips_escaped="''${__chips_escaped//\$/\\\$}"
-          __chips_escaped="''${__chips_escaped//$'\n'/\" PHP_EOL \"}"
-          printf 'env[%s] = "%s"\n' "$__chips_key" "$__chips_escaped" >> "$__chips_tmp_conf"
-        done < "$__chips_tmp_env"
-      ''}
-
-      ${extraEnvAssignments}
-      ${inheritEnvAssignments}
-
-      if [ "''${#__chips_unset_keys_map[@]}" -gt 0 ] && [ -z "''${__chips_skip_php_env[CHIPS_PHP_UNSET_KEYS]+x}" ]; then
-        __chips_unset_keys_list=("''${!__chips_unset_keys_map[@]}")
-        __chips_unset_keys_csv="$(
-          IFS=,
-          printf '%s' "''${__chips_unset_keys_list[*]}"
-        )"
-        printf 'env[CHIPS_PHP_UNSET_KEYS] = "%s"\n' "$__chips_unset_keys_csv" >> "$__chips_tmp_conf"
-      fi
-
-      ${pkgs.coreutils}/bin/mv -fT "$__chips_tmp_conf" "$__chips_runtime_conf"
-      ${pkgs.coreutils}/bin/rm -f "$__chips_tmp_env"
-      trap - EXIT
-
-      __chips_env_unset_args=(-u CHIPS_PHP_UNSET_KEYS -u CHIPS_CLI_PHP_UNSET_KEYS)
-      if [ "''${#__chips_unset_keys_map[@]}" -gt 0 ]; then
-        for __chips_uk in "''${!__chips_unset_keys_map[@]}"; do
-          __chips_env_unset_args+=(-u "$__chips_uk")
-        done
-      fi
-
-      exec ${pkgs.coreutils}/bin/env "''${__chips_env_unset_args[@]}" ${poolOpts.phpPackage}/bin/php-fpm -F -c ${iniFile} --fpm-config "$__chips_runtime_conf"
+      ${exScript}
+      for k in ${concatMapStringsSep " " escapeShellArg inh}; do [ -z "''${sk[$k]+x}" ] && [ -z "''${ef[$k]+x}" ] && [ -z "''${um[$k]+x}" ] && [ -z "''${ex[$k]+x}" ] && [ -n "''${m[$k]-}" ] && emit "$k" "''${m[$k]}"; done
+      [ "''${#um[@]}" -gt 0 ] && [ -z "''${sk[CHIPS_PHP_UNSET_KEYS]+x}" ] && { ul=("''${!um[@]}"); printf 'env[CHIPS_PHP_UNSET_KEYS] = "%s"\n' "$(IFS=,; printf '%s' "''${ul[*]}")" >> "$tc"; }
+      ${pkgs.coreutils}/bin/mv -fT "$tc" "$rc"; ${pkgs.coreutils}/bin/rm -f "$te"; trap - EXIT
+      ua=(-u CHIPS_PHP_UNSET_KEYS -u CHIPS_CLI_PHP_UNSET_KEYS); for uk in "''${!um[@]}"; do ua+=(-u "$uk"); done
+      exec ${pkgs.coreutils}/bin/env "''${ua[@]}" ${p.phpPackage}/bin/php-fpm -F -c ${iniFile} --fpm-config "$rc"
     '';
 
-  phpfpmUnsetWrapper = pool: poolOpts: emptyKeys:
-    pkgs.writeShellScript "phpfpm-unset-${pool}" ''
-      exec ${pkgs.coreutils}/bin/env -u CHIPS_PHP_UNSET_KEYS -u CHIPS_CLI_PHP_UNSET_KEYS ${concatMapStringsSep " " (k: "-u ${escapeShellArg k}") emptyKeys} ${poolOpts.phpPackage}/bin/php-fpm -F -c ${phpIni pool poolOpts} --fpm-config ${fpmCfgFile pool poolOpts}
-    '';
-
-  hasRuntimeConf = any (poolOpts: poolOpts.envFiles != [] || poolOpts.inheritEnv != []) (builtins.attrValues cfg.pools);
-
-  socketDirs = unique (
-    mapAttrsToList (_: opts: builtins.dirOf opts.socket) (
-      filterAttrs (_: opts: hasPrefix "/" opts.socket) cfg.pools
-    )
-  );
+  hasRuntime = any (p: p.envFiles != [] || p.inheritEnv != []) (builtins.attrValues cfg.pools);
+  sockDirs = unique (mapAttrsToList (_: o: builtins.dirOf o.socket) (filterAttrs (_: o: hasPrefix "/" o.socket) cfg.pools));
+  badKeys = map (k: "extraPhpEnv.${k}") (filter isRes (builtins.attrNames cfg.extraPhpEnv)) ++ flatten (mapAttrsToList (p: o: map (k: "pools.${p}.phpEnv.${k}") (filter isRes (builtins.attrNames o.phpEnv)) ++ map (k: "pools.${p}.inheritEnv.${k}") (filter isRes o.inheritEnv)) cfg.pools);
+  valMap = types.attrsOf (types.oneOf [types.str types.int types.bool]);
+  iniType = types.either types.lines (types.attrsOf (types.nullOr (types.oneOf [types.bool types.int types.float types.str])));
 in {
-  imports = [];
-
   options.services.phpfpm = with types; {
     enable = mkEnableOption "PHP-FPM";
-
-    phpPackage = mkOption {
-      type = package;
-      default = pkgs.php;
-      description = "Default PHP package for pools.";
-    };
-
-    settings = mkOption {
-      type = attrsOf (oneOf [str int bool]);
-      default = {};
-      description = "Global PHP-FPM directives.";
-    };
-
-    extraConfig = mkOption {
-      type = nullOr lines;
-      default = null;
-      description = "Extra lines appended to the [global] section of php-fpm.conf.";
-    };
-
-    phpOptions = mkOption {
-      type = either lines (attrsOf (nullOr (oneOf [bool int float str])));
-      default = {};
-      description = "Global php.ini options applied to all pools.";
-    };
-
-    extraPhpEnv = mkOption {
-      type = attrsOf (oneOf [str int bool]);
-      default = {};
-      description = "Environment variables merged into every php-fpm pool configuration.";
-    };
-
-    pools = mkOption {
-      type = attrsOf (submodule ({
-        name,
-        config,
-        ...
-      }: {
-        options = {
-          socket = mkOption {
-            type = str;
-            readOnly = true;
-            description = "Resolved UNIX socket path or listen address for this pool.";
-          };
-
-          listen = mkOption {
-            type = str;
-            default = "";
-            description = "Socket path or TCP address to listen on.";
-          };
-
-          phpPackage = mkOption {
-            type = package;
-            default = cfg.phpPackage;
-            description = "PHP package used by this pool.";
-          };
-
-          phpOptions = mkOption {
-            type = either lines (attrsOf (nullOr (oneOf [bool int float str])));
-            default = {};
-            description = "Pool-specific php.ini directives.";
-          };
-
-          phpEnv = mkOption {
-            type = attrsOf (oneOf [str int bool]);
-            default = {};
-            description = "Environment variables exposed to PHP workers in this pool.";
-          };
-
-          envFiles = mkOption {
-            type = listOf (either path str);
-            default = [];
-            description = "Environment files sourced into the pool's PHP worker environment.";
-          };
-
-          inheritEnv = mkOption {
-            type = listOf str;
-            default = [];
-            description = "Host environment variable names inherited from the FPM master process when non-empty and not overridden.";
-          };
-
-          user = mkOption {
-            type = str;
-            default = "";
-          };
-
-          group = mkOption {
-            type = str;
-            default = "";
-          };
-
-          settings = mkOption {
-            type = attrsOf (oneOf [str int bool]);
-            default = {};
-            description = "PHP-FPM pool directives.";
-          };
-
-          extraConfig = mkOption {
-            type = nullOr lines;
-            default = null;
-          };
+    phpPackage = opt package pkgs.php;
+    settings = opt valMap {};
+    extraConfig = opt (nullOr lines) null;
+    phpOptions = opt iniType {};
+    extraPhpEnv = opt valMap {};
+    pools = opt (attrsOf (submodule ({
+      name,
+      config,
+      ...
+    }: {
+      options = {
+        socket = mkOption {
+          type = str;
+          readOnly = true;
         };
-
-        config = {
-          socket =
-            if config.listen == ""
-            then "${runtimeDir}/${name}.sock"
-            else config.listen;
-
-          settings =
-            {
-              listen = mkDefault config.socket;
-            }
-            // optionalAttrs (config.user != "") {
-              user = mkDefault config.user;
-            }
-            // optionalAttrs (config.group != "") {
-              group = mkDefault config.group;
-            };
-        };
-      }));
-      default = {};
-      description = "PHP-FPM worker pools.";
-    };
+        listen = opt str "";
+        phpPackage = opt package cfg.phpPackage;
+        phpOptions = opt iniType {};
+        phpEnv = opt valMap {};
+        envFiles = opt (listOf (either path str)) [];
+        inheritEnv = opt (listOf str) [];
+        user = opt str "";
+        group = opt str "";
+        settings = opt valMap {};
+        extraConfig = opt (nullOr lines) null;
+      };
+      config = {
+        socket = ifThen (config.listen == "") "${runtimeDir}/${name}.sock" config.listen;
+        settings = {listen = mkDefault config.socket;} // optionalAttrs (config.user != "") {user = mkDefault config.user;} // optionalAttrs (config.group != "") {group = mkDefault config.group;};
+      };
+    }))) {};
   };
 
   config = mkIf (cfg.enable || cfg.pools != {}) {
     assertions = [
       {
-        assertion = reservedExtraPhpEnvKeys == [];
-        message = "services.phpfpm.extraPhpEnv must not set reserved internal key(s): ${concatStringsSep ", " reservedExtraPhpEnvKeys}";
-      }
-      {
-        assertion = reservedPoolPhpEnvEntries == [];
-        message = "services.phpfpm pool phpEnv must not set reserved internal key(s): ${concatStringsSep ", " reservedPoolPhpEnvEntries}";
-      }
-      {
-        assertion = reservedPoolInheritEnvEntries == [];
-        message = "services.phpfpm pool inheritEnv must not include reserved internal key(s): ${concatStringsSep ", " reservedPoolInheritEnvEntries}";
+        assertion = badKeys == [];
+        message = "services.phpfpm must not use reserved internal key(s): ${concatStringsSep ", " badKeys}";
       }
     ];
-
-    project.directories = listToAttrs (
-      map (
-        dir:
-          nameValuePair dir {
-            mode = mkDefault (
-              if dir == runtimeDir && hasRuntimeConf
-              then "0700"
-              else "0755"
-            );
-          }
-      )
-      socketDirs
-    );
-
-    programs.supervisord.programs =
-      mapAttrs' (
-        pool: poolOpts: let
-          rawPoolEnv = cfg.extraPhpEnv // (poolOpts.phpEnv or {});
-          emptyPoolEnvKeys = builtins.attrNames (filterAttrs (_: v: v == "") rawPoolEnv);
-        in
-          nameValuePair "phpfpm-${pool}" {
-            command =
-              if poolOpts.envFiles != [] || poolOpts.inheritEnv != []
-              then "${phpfpmEnvWrapper pool poolOpts}"
-              else if emptyPoolEnvKeys != []
-              then "${phpfpmUnsetWrapper pool poolOpts emptyPoolEnvKeys}"
-              else "${pkgs.coreutils}/bin/env -u CHIPS_PHP_UNSET_KEYS -u CHIPS_CLI_PHP_UNSET_KEYS ${poolOpts.phpPackage}/bin/php-fpm -F -c ${phpIni pool poolOpts} --fpm-config ${fpmCfgFile pool poolOpts}";
-          }
-      )
-      cfg.pools;
+    project.directories = listToAttrs (map (d: nameValuePair d {mode = mkDefault (ifThen (d == runtimeDir && hasRuntime) "0700" "0755");}) sockDirs);
+    programs.supervisord.programs = mapAttrs' (pool: p: let
+      empties = builtins.attrNames (filterAttrs (_: v: v == "") (cfg.extraPhpEnv // (p.phpEnv or {})));
+    in
+      nameValuePair "phpfpm-${pool}" {
+        command =
+          ifThen (p.envFiles != [] || p.inheritEnv != []) "${envWrapper pool p}"
+          "${pkgs.coreutils}/bin/env -u CHIPS_PHP_UNSET_KEYS -u CHIPS_CLI_PHP_UNSET_KEYS ${concatMapStringsSep " " (k: "-u ${escapeShellArg k}") empties} ${p.phpPackage}/bin/php-fpm -F -c ${phpIni pool p} --fpm-config ${pkgs.writeText "phpfpm-${pool}.conf" (fpmCfgText pool p true)}";
+      })
+    cfg.pools;
   };
 }
