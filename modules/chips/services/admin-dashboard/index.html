@@ -21,8 +21,9 @@
   header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; padding: 18px 24px 8px; }
   header h1 { font-size: 18px; margin: 0; }
   header nav { display: flex; gap: 12px; flex-wrap: wrap; }
-  header a { color: var(--accent); text-decoration: none; }
-  header a:hover { text-decoration: underline; }
+  header a, .logs-link { color: var(--accent); text-decoration: none; }
+  header a:hover, .logs-link:hover { text-decoration: underline; }
+  .logs-link { font-size: 12px; }
   #banner { display: none; margin: 8px 24px; padding: 8px 12px; border-radius: 6px; background: var(--bad); color: #fff; }
   main { padding: 8px 24px 40px; display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(min(560px, 100%), 1fr)); align-items: start; }
   section { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
@@ -30,7 +31,7 @@
   .head h2 { font-size: 14px; margin: 0; text-transform: capitalize; flex: 1; }
   .head .count { color: var(--muted); font-size: 12px; }
   button { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 6px; border: 1px solid var(--border); background: transparent; color: var(--text); cursor: pointer; }
-  button:hover { border-color: var(--accent); color: var(--accent); }
+  button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
   button:disabled { opacity: .4; cursor: default; }
   .prog { display: flex; align-items: center; gap: 8px; padding: 7px 14px; border-bottom: 1px solid var(--border); }
   .prog:last-child { border-bottom: none; }
@@ -64,11 +65,13 @@
 <main id="main"></main>
 <script>
 const state = { config: null, programs: [] };
+const pending = new Set();
+let refreshing = false;
 
 const el = (tag, attrs = {}, ...children) => {
   const n = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
-    if (v === undefined) continue;
+    if (v === undefined || v === null) continue;
     if (k === "onclick") n.onclick = v; else n.setAttribute(k, v);
   }
   n.append(...children);
@@ -80,6 +83,19 @@ const dotColor = (s) => ({
   Starting: "var(--busy)", Backoff: "var(--busy)", Stopping: "var(--busy)",
 }[s] || "var(--bad)");
 
+const isActiveState = (s) => s === "Running" || s === "Starting" || s === "Backoff";
+const isTransientState = (s) => s === "Running" || s === "Starting" || s === "Stopping" || s === "Backoff";
+
+function showBanner(msg) {
+  const banner = document.getElementById("banner");
+  if (msg) {
+    banner.textContent = msg;
+    banner.style.display = "block";
+  } else {
+    banner.style.display = "none";
+  }
+}
+
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? {} : {
     method: "POST",
@@ -90,103 +106,265 @@ async function api(path, body) {
   return res;
 }
 
-const start = (name) => api(`/program/start/${name}`, null).then(refresh);
-const stop = (name) => api(`/program/stop/${name}`, null).then(refresh);
-const startAll = (names) => api("/program/startPrograms", names).then(refresh);
-const stopAll = (names) => api("/program/stopPrograms", names).then(refresh);
-
-async function restart(name) {
-  await api(`/program/stop/${name}`, null);
-  for (let i = 0; i < 20; i++) {
-    await new Promise((r) => setTimeout(r, 500));
-    const info = (await (await api("/program/list")).json()).find((p) => p.name === name);
-    if (!info || info.statename !== "Running") break;
+async function runAction(names, fn) {
+  const list = Array.isArray(names) ? names : [names];
+  list.forEach((n) => pending.add(n));
+  render();
+  try {
+    await fn();
+    showBanner(null);
+  } catch (err) {
+    showBanner(`action failed: ${err?.message || err}`);
+  } finally {
+    list.forEach((n) => pending.delete(n));
+    await refresh();
   }
-  await api(`/program/start/${name}`, null);
-  refresh();
 }
 
-function progRow(p) {
+const start = (name) => runAction(name, () => api(`/program/start/${encodeURIComponent(name)}`, null));
+const stop = (name) => runAction(name, () => api(`/program/stop/${encodeURIComponent(name)}`, null));
+const startAll = (names) => runAction(names, () => api("/program/startPrograms", names));
+const stopAll = (names) => runAction(names, () => api("/program/stopPrograms", names));
+
+async function restart(name) {
+  await runAction(name, async () => {
+    const current = state.programs.find((p) => p.name === name);
+    if (!current || isActiveState(current.statename)) {
+      await api(`/program/stop/${encodeURIComponent(name)}`, null);
+      for (let i = 0; i < 40; i++) {
+        await new Promise((r) => setTimeout(r, 250));
+        const list = await (await api("/program/list")).json();
+        const info = list.find((p) => p.name === name);
+        if (!info || !isTransientState(info.statename)) break;
+      }
+    }
+    await api(`/program/start/${encodeURIComponent(name)}`, null);
+  });
+}
+
+function logsHref(programName) {
+  const base = state.config?.victorialogsUrl;
+  if (!base) return null;
+  const query = encodeURIComponent(programName);
+  return `${base.replace(/\/+$/, "")}/select/vmui/#/?query=${query}`;
+}
+
+function ensureStatusNode(p) {
   const running = p.statename === "Running";
   const description = running
     ? p.description
     : `${p.statename}${p.statename === "Exited" ? ` (exit ${p.exitstatus})` : ""}`;
   const details = running && p.description.match(/^pid (\d+), uptime (.+)$/);
-  const status = details
-    ? el("span", { class: "details", title: p.description },
-        el("span", { class: "pid" }, `pid ${details[1]}`),
-        el("span", { class: "uptime" }, `uptime ${details[2]}`),
-      )
-    : el("span", { class: "desc", title: p.description || description }, description);
-  return el("div", { class: "prog" },
-    el("span", { class: "dot", style: `background:${dotColor(p.statename)}` }),
-    el("span", { class: "name", title: p.name }, p.name),
-    status,
-    el("button", { onclick: () => (running ? stop(p.name) : start(p.name)) }, running ? "stop" : "start"),
-    el("button", { onclick: () => restart(p.name), disabled: running ? undefined : "" }, "restart"),
-  );
+  if (details) {
+    return el("span", { class: "details", title: p.description },
+      el("span", { class: "pid" }, `pid ${details[1]}`),
+      el("span", { class: "uptime" }, `uptime ${details[2]}`),
+    );
+  }
+  return el("span", { class: "desc", title: p.description || description }, description);
 }
 
-function section(title, progs) {
-  const names = progs.map((p) => p.name);
-  const running = progs.filter((p) => p.statename === "Running").length;
-  return el("section", {},
-    el("div", { class: "head" },
-      el("h2", {}, title),
-      el("span", { class: "count" }, `${running}/${progs.length} running`),
-      el("button", { onclick: () => startAll(names) }, "start all"),
-      el("button", { onclick: () => stopAll(names) }, "stop all"),
-    ),
-    ...progs.map(progRow),
-  );
+function patchProgRow(existing, p) {
+  const active = isActiveState(p.statename);
+  const canRestart = p.statename === "Running" || p.statename === "Backoff";
+  const busy = pending.has(p.name) || p.statename === "Stopping";
+
+  if (!existing) {
+    const dot = el("span", { class: "dot" });
+    const nameEl = el("span", { class: "name", title: p.name }, p.name);
+    const statusEl = ensureStatusNode(p);
+    const logsUrl = logsHref(p.name);
+    const logsEl = logsUrl
+      ? el("a", { class: "logs-link", href: logsUrl, target: "_blank", rel: "noopener" }, "logs")
+      : null;
+    const toggleBtn = el("button", { "data-role": "toggle" });
+    const restartBtn = el("button", { "data-role": "restart" }, "restart");
+    const row = el("div", { class: "prog", "data-key": `prog:${p.name}` },
+      dot, nameEl, statusEl, ...(logsEl ? [logsEl] : []), toggleBtn, restartBtn,
+    );
+    existing = row;
+  }
+
+  const dot = existing.querySelector(".dot");
+  dot.style.background = dotColor(p.statename);
+
+  const oldStatus = existing.querySelector(".desc, .details");
+  const nextStatus = ensureStatusNode(p);
+  if (oldStatus.className !== nextStatus.className) {
+    oldStatus.replaceWith(nextStatus);
+  } else if (nextStatus.className === "details") {
+    const pid = nextStatus.querySelector(".pid").textContent;
+    const uptime = nextStatus.querySelector(".uptime").textContent;
+    const oldPid = oldStatus.querySelector(".pid");
+    const oldUptime = oldStatus.querySelector(".uptime");
+    if (oldPid.textContent !== pid) oldPid.textContent = pid;
+    if (oldUptime.textContent !== uptime) oldUptime.textContent = uptime;
+    oldStatus.title = nextStatus.title;
+  } else {
+    if (oldStatus.textContent !== nextStatus.textContent) oldStatus.textContent = nextStatus.textContent;
+    oldStatus.title = nextStatus.title;
+  }
+
+  const toggleBtn = existing.querySelector('button[data-role="toggle"]');
+  const toggleLabel = active ? "stop" : "start";
+  if (toggleBtn.textContent !== toggleLabel) toggleBtn.textContent = toggleLabel;
+  toggleBtn.disabled = busy;
+  toggleBtn.onclick = () => (active ? stop(p.name) : start(p.name));
+
+  const restartBtn = existing.querySelector('button[data-role="restart"]');
+  restartBtn.disabled = busy || !canRestart;
+  restartBtn.onclick = () => restart(p.name);
+
+  return existing;
 }
 
-function metaRow(name, members, byName) {
+function patchMetaRow(existing, name, members, byName) {
   const progs = members.map((m) => byName.get(m)).filter(Boolean);
   const names = progs.map((p) => p.name);
   const running = progs.filter((p) => p.statename === "Running").length;
-  const dot = running === 0 ? "var(--stopped)" : running === progs.length ? "var(--running)" : "var(--busy)";
-  return el("div", { class: "prog" },
-    el("span", { class: "dot", style: `background:${dot}` }),
-    el("span", { class: "name", title: names.join(", ") }, name),
-    el("span", { class: "desc" }, `${running}/${progs.length} running`),
-    el("button", { onclick: () => startAll(names) }, "start all"),
-    el("button", { onclick: () => stopAll(names), disabled: running ? undefined : "" }, "stop all"),
-  );
+  const active = progs.filter((p) => isActiveState(p.statename)).length;
+  const dot = running === 0 && active === 0 ? "var(--stopped)" : running === progs.length ? "var(--running)" : "var(--busy)";
+  const busy = names.some((n) => pending.has(n));
+
+  if (!existing) {
+    existing = el("div", { class: "prog", "data-key": `meta:${name}` },
+      el("span", { class: "dot" }),
+      el("span", { class: "name" }, name),
+      el("span", { class: "desc" }),
+      el("button", { "data-role": "start-all" }, "start all"),
+      el("button", { "data-role": "stop-all" }, "stop all"),
+    );
+  }
+
+  existing.querySelector(".dot").style.background = dot;
+  existing.querySelector(".name").title = names.join(", ");
+  const desc = existing.querySelector(".desc");
+  const descText = `${running}/${progs.length} running`;
+  if (desc.textContent !== descText) desc.textContent = descText;
+
+  const startBtn = existing.querySelector('button[data-role="start-all"]');
+  startBtn.disabled = busy || names.length === 0;
+  startBtn.onclick = () => startAll(names);
+
+  const stopBtn = existing.querySelector('button[data-role="stop-all"]');
+  stopBtn.disabled = busy || active === 0;
+  stopBtn.onclick = () => stopAll(names);
+
+  return existing;
+}
+
+function reconcileChildren(parent, desiredNodes) {
+  const desiredSet = new Set(desiredNodes);
+  for (const child of Array.from(parent.children)) {
+    if (!desiredSet.has(child)) child.remove();
+  }
+  desiredNodes.forEach((node, idx) => {
+    const currentAtIdx = parent.children[idx];
+    if (currentAtIdx !== node) {
+      parent.insertBefore(node, currentAtIdx || null);
+    }
+  });
+}
+
+function patchSection(existing, key, title, progs, isMeta = false, metaRows = []) {
+  if (!existing) {
+    const head = isMeta
+      ? el("div", { class: "head" }, el("h2", {}, title))
+      : el("div", { class: "head" },
+          el("h2", {}, title),
+          el("span", { class: "count" }),
+          el("button", { "data-role": "start-all" }, "start all"),
+          el("button", { "data-role": "stop-all" }, "stop all"),
+        );
+    existing = el("section", { class: isMeta ? "meta" : undefined, "data-key": `sec:${key}` }, head);
+  }
+
+  const head = existing.firstElementChild;
+  if (isMeta) {
+    reconcileChildren(existing, [head, ...metaRows]);
+    return existing;
+  }
+
+  const names = progs.map((p) => p.name);
+  const running = progs.filter((p) => p.statename === "Running").length;
+  const active = progs.filter((p) => isActiveState(p.statename)).length;
+  const busy = names.some((n) => pending.has(n));
+
+  const countEl = head.querySelector(".count");
+  const countText = `${running}/${progs.length} running`;
+  if (countEl.textContent !== countText) countEl.textContent = countText;
+
+  const startBtn = head.querySelector('button[data-role="start-all"]');
+  startBtn.disabled = busy;
+  startBtn.onclick = () => startAll(names);
+
+  const stopBtn = head.querySelector('button[data-role="stop-all"]');
+  stopBtn.disabled = busy || active === 0;
+  stopBtn.onclick = () => stopAll(names);
+
+  const rowMap = new Map();
+  for (const child of existing.children) {
+    const k = child.getAttribute("data-key");
+    if (k && k.startsWith("prog:")) rowMap.set(k.slice(5), child);
+  }
+  const rows = progs.map((p) => patchProgRow(rowMap.get(p.name), p));
+  reconcileChildren(existing, [head, ...rows]);
+  return existing;
 }
 
 function render() {
   const main = document.getElementById("main");
-  main.replaceChildren();
+  const secMap = new Map();
+  for (const child of main.children) {
+    const k = child.getAttribute("data-key");
+    if (k && k.startsWith("sec:")) secMap.set(k.slice(4), child);
+  }
 
   const profiles = state.config?.profiles || {};
   const grouped = new Set(Object.values(profiles).flat());
   const byName = new Map(state.programs.map((p) => [p.name, p]));
+  const desiredSections = [];
 
   const metas = Object.entries(state.config?.metaProfiles || {});
   if (metas.length) {
-    main.append(el("section", { class: "meta" },
-      el("div", { class: "head" }, el("h2", {}, "workflows")),
-      ...metas.map(([name, members]) => metaRow(name, members, byName)),
-    ));
+    const existingMetaSec = secMap.get("meta");
+    const metaRowMap = new Map();
+    if (existingMetaSec) {
+      for (const child of existingMetaSec.children) {
+        const k = child.getAttribute("data-key");
+        if (k && k.startsWith("meta:")) metaRowMap.set(k.slice(5), child);
+      }
+    }
+    const metaRows = metas.map(([name, members]) => patchMetaRow(metaRowMap.get(name), name, members, byName));
+    desiredSections.push(patchSection(existingMetaSec, "meta", "workflows", [], true, metaRows));
   }
 
   const core = state.programs.filter((p) => !grouped.has(p.name));
-  if (core.length) main.append(section("core", core));
+  if (core.length) {
+    desiredSections.push(patchSection(secMap.get("core"), "core", "core", core));
+  }
 
   for (const [profile, members] of Object.entries(profiles)) {
     const progs = members.map((m) => byName.get(m)).filter(Boolean);
-    if (progs.length) main.append(section(profile, progs));
+    if (progs.length) {
+      desiredSections.push(patchSection(secMap.get(`profile:${profile}`), `profile:${profile}`, profile, progs));
+    }
   }
+
+  reconcileChildren(main, desiredSections);
 }
 
 async function refresh() {
+  if (refreshing || document.hidden) return;
+  refreshing = true;
   try {
     state.programs = await (await api("/program/list")).json();
-    document.getElementById("banner").style.display = "none";
+    showBanner(null);
   } catch {
     state.programs = [];
-    document.getElementById("banner").style.display = "block";
+    showBanner("supervisord unreachable — is task dev running?");
+  } finally {
+    refreshing = false;
   }
   render();
 }
@@ -201,10 +379,15 @@ async function init() {
   document.title = title;
   document.getElementById("title").textContent = title;
   document.getElementById("links").replaceChildren(
-    ...(state.config.links || []).map((l) => el("a", { href: l.url, target: "_blank" }, l.name)),
+    ...(state.config.links || []).map((l) => el("a", { href: l.url, target: "_blank", rel: "noopener" }, l.name)),
   );
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refresh();
+  });
   await refresh();
-  setInterval(refresh, 3000);
+  setInterval(() => {
+    if (!document.hidden) refresh();
+  }, 3000);
 }
 init();
 </script>

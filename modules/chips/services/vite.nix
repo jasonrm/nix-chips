@@ -1,64 +1,72 @@
 {
-  pkgs,
   lib,
   config,
-  chips,
   ...
-}:
-with lib; let
-  inherit (chips.lib.traefik) hostRegexp;
-  inherit (lib.lists) head drop;
+}: let
+  inherit
+    (lib)
+    filterAttrs
+    head
+    mapAttrs'
+    mkDefault
+    mkEnableOption
+    mkIf
+    mkMerge
+    mkOption
+    nameValuePair
+    replaceStrings
+    toUpper
+    types
+    ;
 
   cfg = config.services.vite;
+  enabledInstances = filterAttrs (_: opts: opts.enable) cfg.instances;
 
   schema =
-    if config.programs.lego.enable
+    if config.project.proxy == "haproxy" && config.services.haproxy.frontends.https.enable
+    then "https"
+    else if config.project.proxy == "traefik" && config.services.traefik.enableHttps
+    then "https"
+    else if config.project.proxy == "none" && config.programs.lego.enable
     then "https"
     else "http";
+
+  defaultNodePackage =
+    if config.toolchains.nodejs.enable
+    then config.toolchains.nodejs.package
+    else config.programs.nodejs.pkg;
 
   moduleOptions = {name, ...}: let
     opts = cfg.instances.${name};
   in {
     options = with types; {
-      enable = mkEnableOption (mdDoc "Enable this Vite instance");
+      enable = mkEnableOption "Enable this Vite instance";
+
+      package = mkOption {
+        type = package;
+        default = defaultNodePackage;
+        description = "Node.js package used to run Vite.";
+      };
 
       domains = mkOption {
         type = listOf str;
         default = ["${name}.${config.project.domainSuffix}"];
-        description = mdDoc "List of domains for this instance.";
-      };
-
-      serverName = mkOption {
-        type = str;
-        default = head opts.domains;
-        description = mdDoc "Server name for the virtual host.";
-      };
-
-      serverAliases = mkOption {
-        type = listOf str;
-        default = drop 1 opts.domains;
-        description = mdDoc "Server aliases for the virtual host.";
-      };
-
-      virtualHost = mkOption {
-        type = submodule (import "${pkgs.path}/nixos/modules/services/web-servers/nginx/vhost-options.nix");
-        default = {};
-        description = mdDoc ''
-          Nginx configuration can be done by adapting {option}`services.nginx.virtualHosts`.
-          See [](#opt-services.nginx.virtualHosts) for further information.
-        '';
+        description = "List of domains for this instance.";
       };
 
       port = mkOption {
-        type = int;
+        type = port;
         default = 5173;
         description = "Port to run Vite dev server on.";
       };
 
       baseURI = mkOption {
         type = str;
-        default = "${schema}://${builtins.head opts.domains}";
-        description = mdDoc "Base URI for the Vite instance.";
+        default =
+          if config.project.proxy == "none"
+          then "${schema}://${config.project.address}:${toString opts.port}"
+          else "${schema}://${head opts.domains}";
+        description = "Base URI for the Vite instance.";
       };
     };
   };
@@ -68,146 +76,47 @@ in {
       instances = mkOption {
         type = attrsOf (submodule moduleOptions);
         default = {};
-        description = mdDoc "Vite instances.";
+        description = "Vite instances.";
       };
     };
   };
 
-  config = mkMerge [
-    {
-      programs.supervisord = {
-        enable = mkDefault (cfg.instances != {});
-        programs = mkMerge (
-          mapAttrsToList (
-            name: opts:
-              if opts.enable
-              then {
-                "${name}" = {
-                  autostart = true;
-                  directory = config.dir.project;
-                  stderr_logfile = "/dev/stderr";
-                  command = "${config.programs.nodejs.pkg}/bin/node ./node_modules/vite/bin/vite.js dev --strictPort --host ${config.project.address} --port ${toString opts.port}";
-                };
-              }
-              else {}
-          )
-          cfg.instances
-        );
-      };
-    }
-    {
-      services.nginx = {
-        virtualHosts = mkMerge (
-          flatten (
-            mapAttrsToList (
-              name: opts:
-                if opts.enable
-                then [
-                  {
-                    "${head opts.domains}" =
-                      opts.virtualHost
-                      // {
-                        serverName = head opts.domains;
-                        serverAliases = drop 1 opts.domains;
-                        locations = {
-                          "/" = {
-                            proxyPass = "http://${config.project.address}:${toString opts.port}";
-                            proxyWebsockets = true;
-                          };
-                        };
-                      }
-                      // (optionalAttrs config.programs.lego.enable {
-                        onlySSL = true;
-                        sslCertificate = config.programs.lego.certFile;
-                        sslCertificateKey = config.programs.lego.keyFile;
-                      });
-                  }
-                ]
-                else []
-            )
-            cfg.instances
-          )
-        );
-      };
-    }
-    {
-      services.traefik = {
-        routers = mkMerge (
-          flatten (
-            mapAttrsToList (
-              name: opts:
-                if opts.enable
-                then [
-                  {
-                    "${name}" = {
-                      service = "${name}";
-                      rule = hostRegexp opts.domains;
-                    };
-                  }
-                ]
-                else []
-            )
-            cfg.instances
-          )
-        );
-        services = mkMerge (
-          flatten (
-            mapAttrsToList (
-              name: opts:
-                if opts.enable
-                then [
-                  {
-                    "${name}" = {
-                      loadBalancer.servers = [{url = "http://${config.project.address}:${toString opts.port}";}];
-                    };
-                  }
-                ]
-                else []
-            )
-            cfg.instances
-          )
-        );
-      };
-    }
-    {
-      devShell = {
-        environment = flatten (
-          mapAttrsToList (
-            name: opts: let
-              sanitizedName = builtins.replaceStrings ["-"] ["_"] name;
-            in
-              if opts.enable
-              then [
-                "VITE_BASE_URI_${lib.toUpper sanitizedName}=${opts.baseURI}"
-                "RESOURCES_BASE_URI_${lib.toUpper sanitizedName}=${opts.baseURI}"
-                "VITE_PORT_${lib.toUpper sanitizedName}=${toString opts.port}"
-                "VITE_DOMAIN_${lib.toUpper sanitizedName}=${builtins.head opts.domains}"
-              ]
-              else []
-          )
-          cfg.instances
-        );
-      };
-      services.php = {
-        phpEnv = mkMerge (
-          flatten (
-            mapAttrsToList (
-              name: opts: let
-                sanitizedName = builtins.replaceStrings ["-"] ["_"] name;
-              in
-                if opts.enable
-                then [
-                  {
-                    "VITE_BASE_URI_${lib.toUpper sanitizedName}" = opts.baseURI;
-                    "RESOURCES_BASE_URI_${lib.toUpper sanitizedName}" = opts.baseURI;
-                  }
-                ]
-                else []
-            )
-            cfg.instances
-          )
-        );
-      };
-    }
-  ];
+  config = mkIf (enabledInstances != {}) {
+    services.managed =
+      mapAttrs' (
+        name: opts: let
+          sanitizedName = toUpper (replaceStrings ["-"] ["_"] name);
+        in
+          nameValuePair "vite-${name}" {
+            enable = true;
+            command = "${opts.package}/bin/node ./node_modules/vite/bin/vite.js dev --strictPort --host ${config.project.address} --port ${toString opts.port}";
+            workingDirectory = config.dir.project;
+            ports.http = opts.port;
+            readiness.tcp = "${config.project.address}:${toString opts.port}";
+            routes =
+              map (domain: {
+                host = domain;
+                port = "http";
+              })
+              opts.domains;
+            runtimeEnv = {
+              "VITE_BASE_URI_${sanitizedName}" = opts.baseURI;
+              "RESOURCES_BASE_URI_${sanitizedName}" = opts.baseURI;
+            };
+          }
+      )
+      enabledInstances;
+
+    devShell.env = mkMerge (
+      lib.mapAttrsToList (
+        name: opts: let
+          sanitizedName = toUpper (replaceStrings ["-"] ["_"] name);
+        in {
+          "VITE_PORT_${sanitizedName}" = mkDefault (toString opts.port);
+          "VITE_DOMAIN_${sanitizedName}" = mkDefault (head opts.domains);
+        }
+      )
+      enabledInstances
+    );
+  };
 }

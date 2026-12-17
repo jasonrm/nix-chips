@@ -2,98 +2,64 @@
   lib,
   pkgs,
   config,
-  chips,
   ...
-}:
-with lib; let
-  inherit (chips.lib.traefik) hostRegexp;
+}: let
+  inherit
+    (lib)
+    getExe'
+    mkDefault
+    mkEnableOption
+    mkIf
+    mkOption
+    mkPackageOption
+    types
+    ;
 
   cfg = config.services.dynamodb;
+  endpoint = "http://${config.project.address}:${toString cfg.port}";
+  domain = "dynamodb.${config.project.domainSuffix}";
 in {
   options = with types; {
     services.dynamodb = {
       enable = mkEnableOption "enable dynamodb";
-
-      virtualHost = mkOption {
-        type = submodule (import "${pkgs.path}/nixos/modules/services/web-servers/nginx/vhost-options.nix");
-        default = {};
-        description = mdDoc ''
-          Nginx configuration can be done by adapting {option}`services.nginx.virtualHosts`.
-          See [](#opt-services.nginx.virtualHosts) for further information.
-        '';
-      };
-
-      port = lib.mkOption {
-        type = int;
+      package = mkPackageOption pkgs "dynamodb" {};
+      port = mkOption {
+        type = port;
         default = config.ports.dynamodb;
       };
-      dataDir = lib.mkOption {
-        type = path;
+      dataDir = mkOption {
+        type = str;
         default = "${config.dir.data}/dynamodb";
       };
     };
   };
 
-  config = mkMerge [
-    (mkIf cfg.enable {
-      dir.ensureExists = [cfg.dataDir];
-
-      devShell.environment = [
-        "AWS_ENDPOINT_URL_DYNAMODB=http://${config.project.address}:${toString cfg.port}"
-        "DYNAMODB_PORT=${toString cfg.port}"
-        "DYNAMODB_DOMAIN=dynamodb.${config.project.domainSuffix}"
-      ];
-
-      services.php = {
-        phpEnv = {
-          "AWS_ENDPOINT_URL_DYNAMODB" = "http://${config.project.address}:${toString cfg.port}";
-        };
+  config = mkIf cfg.enable {
+    services.managed.dynamodb = {
+      enable = true;
+      command = getExe' cfg.package "dynamodb-local";
+      workingDirectory = cfg.dataDir;
+      dirs.${cfg.dataDir}.mode = "0755";
+      ports.http = cfg.port;
+      env = {
+        DYNAMODB_PORT = toString cfg.port;
+        DYNAMODB_DATA_PATH = cfg.dataDir;
       };
-      programs = {
-        supervisord.programs = {
-          dynamodb = {
-            directory = cfg.dataDir;
-            command = "${pkgs.dynamodb}/bin/dynamodb-local";
-            environment = [
-              "DYNAMODB_PORT=${toString cfg.port}"
-              "DYNAMODB_DATA_PATH=${cfg.dataDir}"
-            ];
-            autostart = true;
-            stderr_logfile = "/dev/stderr";
-          };
-        };
-      };
-
-      services.nginx.virtualHosts.dynamodb =
-        cfg.virtualHost
-        // {
-          serverName = "dynamodb.${config.project.domainSuffix}";
-          locations = {
-            "/" = {
-              proxyPass = "http://${config.project.address}:${toString cfg.port}";
-              proxyWebsockets = true;
-            };
-          };
+      readiness.tcp = "${config.project.address}:${toString cfg.port}";
+      routes = [
+        {
+          host = domain;
+          port = "http";
         }
-        // (optionalAttrs config.programs.lego.enable {
-          onlySSL = true;
-          sslCertificate = config.programs.lego.certFile;
-          sslCertificateKey = config.programs.lego.keyFile;
-        });
-
-      services.traefik = {
-        routers = {
-          dynamodb = {
-            service = "dynamodb";
-            rule = hostRegexp ["dynamodb"] [config.project.domainSuffix];
-          };
-        };
-        services = {
-          dynamodb = {
-            loadBalancer.servers = [{url = "http://${config.project.address}:${toString cfg.port}";}];
-          };
-        };
+      ];
+      runtimeEnv = {
+        AWS_ENDPOINT_URL_DYNAMODB = endpoint;
       };
-    })
-  ];
+    };
+
+    devShell.env = {
+      DYNAMODB_PORT = mkDefault (toString cfg.port);
+      DYNAMODB_DOMAIN = mkDefault domain;
+    };
+  };
 }

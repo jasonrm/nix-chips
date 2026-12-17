@@ -4,7 +4,26 @@
   config,
   ...
 }: let
-  inherit (lib) mkOption mkEnableOption mkIf mkDefault mkMerge types optional optionalString mapAttrsToList concatStringsSep concatMapStringsSep escapeShellArg filter head;
+  inherit
+    (lib)
+    concatMapStringsSep
+    concatStringsSep
+    escapeShellArg
+    filter
+    head
+    isString
+    mapAttrsToList
+    mkDefault
+    mkEnableOption
+    mkIf
+    mkMerge
+    mkOption
+    optional
+    optionalAttrs
+    optionalString
+    replaceStrings
+    types
+    ;
 
   cfg = config.services.garage;
 
@@ -13,13 +32,10 @@
 
   garageBin = "${cfg.package}/bin/garage";
 
-  # S3 connection details, shared between the dev shell and consumers (php).
-  s3Endpoint = "http://${config.project.address}:${toString config.ports.garageS3}";
+  s3Host = "${config.project.address}:${toString config.ports.garageS3}";
+  s3Endpoint = "http://${s3Host}";
   s3Region = cfg.settings.s3_api.s3_region;
 
-  # `garage` CLI wrapper that points at the generated config (and rpc_secret)
-  # so interactive commands (status, layout, bucket, key, ...) talk to the
-  # running dev server. Mirrors the wrapper from the upstream NixOS module.
   garageCli = pkgs.writeShellScriptBin "garage" ''
     set -a
     ${optionalString (cfg.environmentFile != null) ''
@@ -29,32 +45,6 @@
     exec ${garageBin} -c ${configFile} "$@"
   '';
 
-  # Single-node bootstrap: assign a layout to this node and apply it. Garage
-  # is unusable (no storage capacity) until a layout is applied at least once.
-  garageInit = pkgs.writeShellScriptBin "garage-init" ''
-    set -euo pipefail
-    garage() { ${garageCli}/bin/garage "$@"; }
-    if ! garage status | ${pkgs.gnugrep}/bin/grep -q "NO ROLE ASSIGNED"; then
-      echo "garage: node already has a role assigned, nothing to do"
-      exit 0
-    fi
-    nodeId="$(garage node id -q | ${pkgs.coreutils}/bin/cut -d@ -f1)"
-    garage layout assign -z dc1 -c 1G "$nodeId"
-    # apply at current version + 1 (a fresh cluster is at version 0)
-    version="$(garage layout show | ${pkgs.gnugrep}/bin/grep -oiE 'version[: ]+[0-9]+' | ${pkgs.gnugrep}/bin/grep -oE '[0-9]+' | head -n1)"
-    garage layout apply --version "$((version + 1))"
-  '';
-
-  # Declarative bucket provisioning, applied idempotently by `garage-init` after
-  # the layout. Garage exposes no CLI for CORS, so CORS rules are pushed through
-  # the S3 PutBucketCors API using the bucket's own key.
-  awsConfig = pkgs.writeText "garage-aws-config" ''
-    [default]
-    s3 =
-        addressing_style = path
-  '';
-
-  # PutBucketCors is a bucket-admin operation, so CORS is applied with an owner key.
   corsKeyOf = bucket: let
     owners = filter (key: key.owner) bucket.keys;
   in
@@ -62,18 +52,20 @@
     then null
     else head owners;
 
-  corsConfigFile = name: bucket:
-    pkgs.writeText "garage-cors-${name}.json" (builtins.toJSON {
-      CORSRules = [
-        {
-          AllowedOrigins = bucket.cors.allowedOrigins;
-          AllowedMethods = bucket.cors.allowedMethods;
-          AllowedHeaders = bucket.cors.allowedHeaders;
-          ExposeHeaders = bucket.cors.exposeHeaders;
-          MaxAgeSeconds = bucket.cors.maxAgeSeconds;
-        }
-      ];
-    });
+  escapeXml = replaceStrings ["&" "<" ">" "\"" "'"] ["&amp;" "&lt;" "&gt;" "&quot;" "&apos;"];
+
+  corsXmlFile = name: bucket:
+    pkgs.writeText "garage-cors-${name}.xml" ''
+      <CORSConfiguration>
+        <CORSRule>
+          ${concatMapStringsSep "\n" (o: "<AllowedOrigin>${escapeXml o}</AllowedOrigin>") bucket.cors.allowedOrigins}
+          ${concatMapStringsSep "\n" (m: "<AllowedMethod>${escapeXml m}</AllowedMethod>") bucket.cors.allowedMethods}
+          ${concatMapStringsSep "\n" (h: "<AllowedHeader>${escapeXml h}</AllowedHeader>") bucket.cors.allowedHeaders}
+          ${concatMapStringsSep "\n" (h: "<ExposeHeader>${escapeXml h}</ExposeHeader>") bucket.cors.exposeHeaders}
+          <MaxAgeSeconds>${toString bucket.cors.maxAgeSeconds}</MaxAgeSeconds>
+        </CORSRule>
+      </CORSConfiguration>
+    '';
 
   grantCommands = bucket:
     concatMapStringsSep "\n" (key: ''
@@ -82,6 +74,47 @@
       garage bucket allow ${optionalString key.read "--read "}${optionalString key.write "--write "}${optionalString key.owner "--owner "}${escapeShellArg bucket.name} --key ${escapeShellArg key.id}
     '')
     bucket.keys;
+
+  putCorsScript = pkgs.writeShellScript "garage-put-cors" ''
+    set -euo pipefail
+    bucket="$1"
+    xml_file="$2"
+    key_id="$3"
+    key_secret="$4"
+
+    date_stamp="$(${pkgs.coreutils}/bin/date -u +%Y%m%d)"
+    amz_date="$(${pkgs.coreutils}/bin/date -u +%Y%m%dT%H%M%SZ)"
+    content_md5="$(${pkgs.openssl}/bin/openssl dgst -md5 -binary "$xml_file" | ${pkgs.coreutils}/bin/base64 | ${pkgs.coreutils}/bin/tr -d '\n')"
+    payload_hash="$(${pkgs.openssl}/bin/openssl dgst -sha256 -binary "$xml_file" | ${pkgs.coreutils}/bin/od -An -tx1 | ${pkgs.coreutils}/bin/tr -d ' \n')"
+
+    canonical_headers="content-md5:''${content_md5}\nhost:${s3Host}\nx-amz-content-sha256:''${payload_hash}\nx-amz-date:''${amz_date}\n"
+    signed_headers="content-md5;host;x-amz-content-sha256;x-amz-date"
+    canonical_request="PUT\n/''${bucket}\ncors=\n''${canonical_headers}\n''${signed_headers}\n''${payload_hash}"
+    req_hash="$(printf '%b' "$canonical_request" | ${pkgs.openssl}/bin/openssl dgst -sha256 -binary | ${pkgs.coreutils}/bin/od -An -tx1 | ${pkgs.coreutils}/bin/tr -d ' \n')"
+
+    scope="''${date_stamp}/${s3Region}/s3/aws4_request"
+    string_to_sign="AWS4-HMAC-SHA256\n''${amz_date}\n''${scope}\n''${req_hash}"
+
+    hmac_hex() {
+      printf '%b' "$2" | ${pkgs.openssl}/bin/openssl dgst -sha256 -mac HMAC -macopt "hexkey:$1" -binary | ${pkgs.coreutils}/bin/od -An -tx1 | ${pkgs.coreutils}/bin/tr -d ' \n'
+    }
+
+    k_secret_hex="$(printf '%s' "AWS4''${key_secret}" | ${pkgs.coreutils}/bin/od -An -tx1 | ${pkgs.coreutils}/bin/tr -d ' \n')"
+    k_date="$(hmac_hex "$k_secret_hex" "$date_stamp")"
+    k_region="$(hmac_hex "$k_date" "${s3Region}")"
+    k_service="$(hmac_hex "$k_region" "s3")"
+    k_signing="$(hmac_hex "$k_service" "aws4_request")"
+    signature="$(hmac_hex "$k_signing" "$string_to_sign")"
+
+    ${pkgs.curl}/bin/curl -fsS -X PUT "${s3Endpoint}/''${bucket}?cors" \
+      -H "Content-MD5: ''${content_md5}" \
+      -H "Host: ${s3Host}" \
+      -H "x-amz-content-sha256: ''${payload_hash}" \
+      -H "x-amz-date: ''${amz_date}" \
+      -H "Authorization: AWS4-HMAC-SHA256 Credential=''${key_id}/''${scope}, SignedHeaders=''${signed_headers}, Signature=''${signature}" \
+      -H "Content-Type: application/xml" \
+      --data-binary "@''${xml_file}"
+  '';
 
   corsCommand = name: bucket:
     if bucket.cors == null
@@ -92,14 +125,7 @@
       key = corsKeyOf bucket;
     in ''
       echo "garage: applying CORS rules to bucket ${bucket.name}"
-      AWS_ACCESS_KEY_ID=${escapeShellArg key.id} \
-      AWS_SECRET_ACCESS_KEY=${escapeShellArg key.secret} \
-      AWS_DEFAULT_REGION=${escapeShellArg s3Region} \
-      AWS_CONFIG_FILE=${awsConfig} \
-      AWS_EC2_METADATA_DISABLED=true \
-        ${pkgs.awscli2}/bin/aws --endpoint-url ${s3Endpoint} s3api put-bucket-cors \
-          --bucket ${escapeShellArg bucket.name} \
-          --cors-configuration file://${corsConfigFile name bucket}
+      ${putCorsScript} ${escapeShellArg bucket.name} ${corsXmlFile name bucket} ${escapeShellArg key.id} ${escapeShellArg key.secret}
     '';
 
   bucketCommands = name: bucket: ''
@@ -114,6 +140,22 @@
     set -euo pipefail
     garage() { ${garageCli}/bin/garage "$@"; }
     ${concatStringsSep "\n" (mapAttrsToList bucketCommands cfg.buckets)}
+  '';
+
+  garageInit = pkgs.writeShellScriptBin "garage-init" ''
+    set -euo pipefail
+    garage() { ${garageCli}/bin/garage "$@"; }
+    status_out="$(garage status)"
+    if printf '%s\n' "$status_out" | ${pkgs.gnugrep}/bin/grep -q "NO ROLE ASSIGNED"; then
+      nodeId="$(garage node id -q | ${pkgs.coreutils}/bin/cut -d@ -f1)"
+      garage layout assign -z dc1 -c 1G "$nodeId"
+      version="$(garage layout show | ${pkgs.gnugrep}/bin/grep -oiE 'version[: ]+[0-9]+' | ${pkgs.gnugrep}/bin/grep -oE '[0-9]+' | head -n1)"
+      garage layout apply --version "$((version + 1))"
+    else
+      echo "garage: node already has a role assigned, nothing to do"
+    fi
+    ${optionalString (cfg.buckets != {}) "${bucketsInit}/bin/garage-buckets-init"}
+    ${optionalString (cfg.initScript != null) cfg.initScript}
   '';
 in {
   options = {
@@ -141,9 +183,15 @@ in {
       };
 
       environmentFile = mkOption {
-        type = nullOr path;
+        type = nullOr str;
         default = null;
-        description = "File containing environment variables to be passed to the Garage server.";
+        description = "Runtime path to an environment file passed to Garage.";
+      };
+
+      initScript = mkOption {
+        type = nullOr lines;
+        default = null;
+        description = "Optional shell commands run at the end of garage-init after layout and buckets are provisioned.";
       };
 
       settings = mkOption {
@@ -168,18 +216,20 @@ in {
       s3PublicHost = mkOption {
         type = str;
         default = "s3.${config.project.domainSuffix}";
-        description = ''
-          Public hostname the S3 API is fronted at (haproxy/traefik). A single
-          label under the project domain so it is covered by the wildcard dns +
-          cert; buckets are addressed path-style (host/bucket/key).
-        '';
+        description = "Public hostname fronting the Garage S3 API.";
+      };
+
+      adminPublicHost = mkOption {
+        type = str;
+        default = "garage-admin.${config.project.domainSuffix}";
+        description = "Public hostname fronting the Garage Admin API.";
       };
 
       s3PublicEndpoint = mkOption {
         type = str;
         default = "https://${cfg.s3PublicHost}";
         defaultText = "https://\${config.services.garage.s3PublicHost}";
-        description = "Public HTTPS endpoint for the S3 API, for browser/presigned-URL uploads.";
+        description = "Public HTTPS endpoint for the S3 API.";
       };
 
       buckets = mkOption {
@@ -232,7 +282,7 @@ in {
             };
             cors = mkOption {
               default = null;
-              description = "CORS rule applied to the bucket via S3 PutBucketCors. Requires at least one key.";
+              description = "CORS rule applied to the bucket via S3 PutBucketCors. Requires at least one owner key.";
               type = nullOr (submodule {
                 options = {
                   allowedOrigins = mkOption {
@@ -266,12 +316,8 @@ in {
 
   config = mkMerge [
     (mkIf cfg.enable {
-      # Single-node dev defaults. Everything is mkDefault so a project can
-      # override any of it via `services.garage.settings`.
       services.garage.settings = {
         replication_factor = mkDefault 1;
-        # Non-secret, deterministic dev value (64 hex chars). Override for
-        # anything that leaves localhost.
         rpc_secret = mkDefault "1799bccfd7411eddcf9ebd316bc1f5287ad12a68094e1c6ac6abde7e6feae1ec";
         rpc_bind_addr = mkDefault "${config.project.address}:${toString config.ports.garageRpc}";
         rpc_public_addr = mkDefault "${config.project.address}:${toString config.ports.garageRpc}";
@@ -294,63 +340,51 @@ in {
         };
       };
 
-      # Garage will not create the parent of the metadata/data dirs.
-      dir.ensureExists =
-        [cfg.settings.metadata_dir]
-        ++ optional (lib.isString cfg.settings.data_dir) cfg.settings.data_dir;
-
       devShell.contents = [garageCli garageInit];
 
-      devShell.environment = [
-        "AWS_ENDPOINT_URL=${s3Endpoint}"
-        "AWS_DEFAULT_REGION=${s3Region}"
-      ];
-
-      # Also expose the endpoint to PHP workers. phpfpm runs with clear_env=yes
-      # and gets its env only from env[...] lines, so devShell.environment alone
-      # would not reach PHP. Setting services.php.phpEnv is safe even when php is
-      # unused (the option exists and is only consumed by enabled instances).
-      services.php.phpEnv = {
-        AWS_ENDPOINT_URL = s3Endpoint;
-        AWS_DEFAULT_REGION = s3Region;
-      };
-
-      programs.supervisord.programs.garage = {
+      services.managed.garage = {
+        enable = true;
         command = "${garageBin} -c ${configFile} server";
-        environment =
-          ["RUST_LOG=garage=${cfg.logLevel}"]
-          ++ mapAttrsToList (n: v: "${n}=${v}") cfg.extraEnvironment;
+        dirs =
+          {
+            ${cfg.settings.metadata_dir}.mode = "0755";
+          }
+          // optionalAttrs (isString cfg.settings.data_dir) {
+            ${cfg.settings.data_dir}.mode = "0755";
+          };
+        ports = {
+          s3 = config.ports.garageS3;
+          rpc = config.ports.garageRpc;
+          web = config.ports.garageWeb;
+          admin = config.ports.garageAdmin;
+        };
+        readiness.tcp = s3Host;
+        env = {RUST_LOG = "garage=${cfg.logLevel}";} // cfg.extraEnvironment;
         envFiles = optional (cfg.environmentFile != null) cfg.environmentFile;
+        routes = [
+          {
+            host = cfg.s3PublicHost;
+            port = "s3";
+            adminLink = {
+              name = "S3";
+              path = "/";
+            };
+          }
+          {
+            host = cfg.adminPublicHost;
+            port = "admin";
+          }
+        ];
+        runtimeEnv = {
+          AWS_ENDPOINT_URL_S3 = s3Endpoint;
+          AWS_DEFAULT_REGION = s3Region;
+        };
       };
 
       programs.taskfile.config.tasks.garage-init = {
         desc = "Provision dev object storage: apply the single-node layout, then create buckets/keys/website/CORS";
-        cmds =
-          ["${garageInit}/bin/garage-init"]
-          ++ optional (cfg.buckets != {}) "${bucketsInit}/bin/garage-buckets-init";
+        cmds = ["${garageInit}/bin/garage-init"];
       };
-
-      services.traefik = {
-        routers.garage = {
-          entryPoints = ["http"];
-          service = "garage";
-          rule = "Host(`${cfg.s3PublicHost}`)";
-        };
-        services.garage.loadBalancer.servers = [
-          {url = "http://${config.project.address}:${toString config.ports.garageS3}";}
-        ];
-      };
-
-      services.haproxy.virtualHosts.garage = {
-        host = cfg.s3PublicHost;
-        backend = "garage";
-      };
-      services.haproxy.backends.garage.servers = [
-        {
-          name = "garage";
-          address = "${config.project.address}:${toString config.ports.garageS3}";
-        }
-      ];
     })
   ];
 }

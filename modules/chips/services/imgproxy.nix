@@ -2,34 +2,42 @@
   pkgs,
   lib,
   config,
-  chips,
   ...
-}:
-with lib; let
-  inherit (chips.lib.traefik) hostRegexp;
+}: let
+  inherit
+    (lib)
+    getExe
+    mkDefault
+    mkEnableOption
+    mkIf
+    mkOption
+    mkPackageOption
+    types
+    ;
 
   cfg = config.services.imgproxy;
+  domain = "imgproxy.${config.project.domainSuffix}";
 
   schema =
-    if config.programs.lego.enable
+    if config.project.proxy == "haproxy" && config.services.haproxy.frontends.https.enable
+    then "https"
+    else if config.project.proxy == "traefik" && config.services.traefik.enableHttps
+    then "https"
+    else if config.project.proxy == "none" && config.programs.lego.enable
     then "https"
     else "http";
+
+  baseUri =
+    if config.project.proxy == "none"
+    then "${schema}://${config.project.address}:${toString cfg.port}"
+    else "${schema}://${domain}";
 in {
   options = with types; {
     services.imgproxy = {
-      enable = mkEnableOption (mdDoc "Enable Imgproxy server.");
-
-      virtualHost = mkOption {
-        type = submodule (import "${pkgs.path}/nixos/modules/services/web-servers/nginx/vhost-options.nix");
-        default = {};
-        description = mdDoc ''
-          Nginx configuration can be done by adapting {option}`services.nginx.virtualHosts`.
-          See [](#opt-services.nginx.virtualHosts) for further information.
-        '';
-      };
-
+      enable = mkEnableOption "Enable Imgproxy server.";
+      package = mkPackageOption pkgs "imgproxy" {};
       port = mkOption {
-        type = int;
+        type = port;
         default = 18080;
         description = "Port to run Imgproxy server on.";
       };
@@ -37,60 +45,29 @@ in {
   };
 
   config = mkIf cfg.enable {
-    devShell = {
-      environment = [
-        "IMGPROXY_BASE_URI=${schema}://imgproxy.${config.project.domainSuffix}"
-        "IMGPROXY_PORT=${toString cfg.port}"
-        "IMGPROXY_DOMAIN=imgproxy.${config.project.domainSuffix}"
+    services.managed.imgproxy = {
+      enable = true;
+      command = getExe cfg.package;
+      workingDirectory = config.dir.project;
+      ports.http = cfg.port;
+      env = {
+        IMGPROXY_BIND = "${config.project.address}:${toString cfg.port}";
+      };
+      readiness.tcp = "${config.project.address}:${toString cfg.port}";
+      routes = [
+        {
+          host = domain;
+          port = "http";
+        }
       ];
-    };
-
-    services.php = {
-      phpEnv = {
-        "IMGPROXY_BASE_URI" = "${schema}://imgproxy.${config.project.domainSuffix}";
-      };
-    };
-    programs = {
-      supervisord.programs = {
-        imgproxy = {
-          directory = config.dir.project;
-          command = "${pkgs.imgproxy}/bin/imgproxy";
-          environment = ["IMGPROXY_BIND=${config.project.address}:${toString cfg.port}"];
-          autostart = true;
-          stderr_logfile = "/dev/stderr";
-        };
+      runtimeEnv = {
+        IMGPROXY_BASE_URI = baseUri;
       };
     };
 
-    services.nginx.virtualHosts.imgproxy =
-      cfg.virtualHost
-      // {
-        serverName = "imgproxy.${config.project.domainSuffix}";
-        locations = {
-          "/" = {
-            proxyPass = "http://${config.project.address}:${toString cfg.port}";
-            proxyWebsockets = true;
-          };
-        };
-      }
-      // (optionalAttrs config.programs.lego.enable {
-        onlySSL = true;
-        sslCertificate = config.programs.lego.certFile;
-        sslCertificateKey = config.programs.lego.keyFile;
-      });
-
-    services.traefik = {
-      routers = {
-        imgproxy = {
-          service = "imgproxy";
-          rule = hostRegexp ["imgproxy"] [config.project.domainSuffix];
-        };
-      };
-      services = {
-        imgproxy = {
-          loadBalancer.servers = [{url = "http://${config.project.address}:${toString cfg.port}";}];
-        };
-      };
+    devShell.env = {
+      IMGPROXY_PORT = mkDefault (toString cfg.port);
+      IMGPROXY_DOMAIN = mkDefault domain;
     };
   };
 }

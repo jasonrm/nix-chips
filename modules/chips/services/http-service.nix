@@ -2,17 +2,23 @@
   lib,
   config,
   ...
-}:
-with lib; let
+}: let
+  inherit
+    (lib)
+    mapAttrs
+    mkIf
+    mkOption
+    types
+    ;
+
   cfg = config.services.httpServices;
 in {
   options = with types; {
     services.httpServices = mkOption {
       default = {};
       description = ''
-        One supervised HTTP process behind haproxy: each entry emits the
-        matching programs.supervisord.programs.<name>, a haproxy backend
-        on project.address:port, and a virtualHost routing host -> backend.
+        One supervised HTTP process routed through the active proxy: delegates to
+        services.managed.<name>.
       '';
       type = attrsOf (submodule ({name, ...}: {
         options = {
@@ -21,7 +27,7 @@ in {
             description = "Command to supervise.";
           };
           port = mkOption {
-            type = int;
+            type = port;
             description = "Port the service listens on (bound on project.address).";
           };
           host = mkOption {
@@ -49,7 +55,7 @@ in {
           backendExtraConfig = mkOption {
             type = lines;
             default = "";
-            description = "Raw lines appended to the haproxy backend block (e.g. timeout tunnel 1h).";
+            description = "Raw lines appended to the backend block (e.g. timeout tunnel 1h).";
           };
           programExtraConfig = mkOption {
             type = attrs;
@@ -62,32 +68,28 @@ in {
   };
 
   config = mkIf (cfg != {}) {
-    programs.supervisord = {
-      enable = true;
-      programs =
-        mapAttrs (
-          name: svc:
+    services.managed =
+      mapAttrs (
+        _: svc: {
+          enable = true;
+          inherit (svc) command autostart envFiles;
+          workingDirectory = svc.directory;
+          ports.http = svc.port;
+          readiness.tcp = "${config.project.address}:${toString svc.port}";
+          routes = [
             {
-              inherit (svc) autostart command environment envFiles;
+              inherit (svc) host;
+              port = "http";
+              inherit (svc) backendExtraConfig;
             }
-            // optionalAttrs (svc.directory != null) {inherit (svc) directory;}
-            // svc.programExtraConfig
-        )
-        cfg;
-    };
-    services.haproxy = {
-      backends =
-        mapAttrs (name: svc: {
-          servers = [{address = "${config.project.address}:${toString svc.port}";}];
-          extraConfig = svc.backendExtraConfig;
-        })
-        cfg;
-      virtualHosts =
-        mapAttrs (name: svc: {
-          inherit (svc) host;
-          backend = name;
-        })
-        cfg;
-    };
+          ];
+          supervisord =
+            {
+              environment = svc.environment;
+            }
+            // svc.programExtraConfig;
+        }
+      )
+      cfg;
   };
 }

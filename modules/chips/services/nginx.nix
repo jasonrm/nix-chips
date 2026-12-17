@@ -4,14 +4,14 @@
   config,
   ...
 }: let
-  inherit (lib) mkOption;
+  inherit (lib) mkDefault mkIf;
 
   cfg = config.services.nginx;
+  nginxDir = "${config.dir.data}/nginx";
 
   customConfigPath = pkgs.runCommand "nginx.conf" {} ''
-    CONFIG_FILE=$(echo "${config.systemd.services.nginx.serviceConfig.ExecStart}" | sed "s/.*-c '\([^']*\)'.*/\1/g")
-    cp $CONFIG_FILE $out
-    substituteInPlace $out --replace "/run/nginx/" "${config.dir.data}/nginx/"
+    cp ${config.environment.etc."nginx/nginx.conf".source} $out
+    substituteInPlace $out --replace-quiet "/run/nginx/" "${nginxDir}/"
   '';
 
   execCommand = pkgs.writeShellScriptBin "nginx" ''
@@ -26,27 +26,45 @@
 in {
   imports = [];
 
-  config = lib.mkIf cfg.enable {
+  config = mkIf cfg.enable {
     services.nginx = {
-      defaultListenAddresses = lib.mkDefault [config.project.address];
+      defaultListenAddresses = mkDefault [config.project.address];
+      defaultHTTPListenPort = mkDefault config.ports.nginx;
       recommendedTlsSettings = true;
       recommendedOptimisation = true;
       recommendedGzipSettings = true;
       appendHttpConfig = ''
-        access_log  ${config.dir.data}/nginx/access.log;
-        error_log  ${config.dir.data}/nginx/error.log;
+        access_log  ${nginxDir}/access.log;
+        error_log  ${nginxDir}/error.log;
 
         # Override all the temp directories to make nginx happy
-        client_body_temp_path ${config.dir.data}/nginx/client_body_temp;
-        proxy_temp_path ${config.dir.data}/nginx/proxy_temp;
-        fastcgi_temp_path ${config.dir.data}/nginx/fastcgi_temp;
-        uwsgi_temp_path ${config.dir.data}/nginx/uwsgi_temp;
-        scgi_temp_path ${config.dir.data}/nginx/scgi_temp;
+        client_body_temp_path ${nginxDir}/client_body_temp;
+        proxy_temp_path ${nginxDir}/proxy_temp;
+        fastcgi_temp_path ${nginxDir}/fastcgi_temp;
+        uwsgi_temp_path ${nginxDir}/uwsgi_temp;
+        scgi_temp_path ${nginxDir}/scgi_temp;
       '';
     };
+
+    project.directories = {
+      "${nginxDir}".mode = "0755";
+      "${nginxDir}/client_body_temp".mode = "0755";
+      "${nginxDir}/proxy_temp".mode = "0755";
+      "${nginxDir}/fastcgi_temp".mode = "0755";
+      "${nginxDir}/uwsgi_temp".mode = "0755";
+      "${nginxDir}/scgi_temp".mode = "0755";
+    };
+
+    ports.allocations.nginx = {
+      port = cfg.defaultHTTPListenPort;
+      host = config.project.address;
+      owner = "services.nginx";
+    };
+
     programs.supervisord.programs.nginx = {
       command = "${execCommand}/bin/nginx";
     };
+
     devShell = {
       contents = [nginx-debug];
     };
