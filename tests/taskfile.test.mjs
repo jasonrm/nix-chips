@@ -1,18 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 const task = process.env.TASK_BIN;
+const yq = process.env.YQ_BIN;
 const taskfile = process.env.TASKFILE;
-assert.ok(task && taskfile, 'Run via the taskfile Nix check (TASK_BIN and TASKFILE required)');
-const config = JSON.parse(readFileSync(taskfile, 'utf8'));
+assert.ok(task && yq && taskfile, 'Run via the taskfile Nix check (TASK_BIN, YQ_BIN, TASKFILE required)');
 
-function run(name, { terminal = false, mode = 'auto', env = {} } = {}) {
-  const args = ['--terminal-status', mode, '--taskfile', taskfile, name];
+const rawYaml = readFileSync(taskfile, 'utf8');
+const parsedYaml = spawnSync(yq, ['-o=json', taskfile], { encoding: 'utf8' });
+assert.equal(parsedYaml.error, undefined);
+assert.equal(parsedYaml.status, 0, parsedYaml.stderr);
+const config = JSON.parse(parsedYaml.stdout);
+
+function run(name, { terminal = false, env = {}, cwd } = {}) {
+  const args = ['--taskfile', taskfile, name];
   const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
   const options = {
-    encoding: 'utf8', timeout: 10000,
+    encoding: 'utf8',
+    timeout: 10000,
+    cwd,
     env: { ...process.env, TERM: 'xterm-256color', CI: '', ...env },
   };
   const result = terminal
@@ -26,62 +36,78 @@ function run(name, { terminal = false, mode = 'auto', env = {} } = {}) {
   return result;
 }
 
-const reports = output => [...output.matchAll(/\x1b\]7501;([^\x07\x1b]*)(?:\x07|\x1b\\)/g)].map(match => match[1]);
+const osc7501 = output => [...output.matchAll(/\x1b\]7501;([^\x07\x1b]*)(?:\x07|\x1b\\)/g)].map(match => match[1]);
+const osc0 = output => [...output.matchAll(/\x1b\]0;([^\x07\x1b]*)(?:\x07|\x1b\\)/g)].map(match => match[1]);
 
-test('generated tasks preserve commands, dependencies, and aliases', () => {
+test('generated Taskfile is valid YAML and preserves tasks without Nix-only fields', () => {
+  assert.ok(!rawYaml.trimStart().startsWith('{'), 'Taskfile.yml should be serialized as YAML, not JSON');
+  assert.equal(config.version, '3');
   assert.deepEqual(config.tasks.example.deps, ['prepare']);
   assert.deepEqual(config.tasks.example.aliases, ['alias']);
   assert.deepEqual(config.tasks.example.cmds, ["printf 'body\\n'"]);
   assert.equal(config.tasks.prepare.cmd, "printf 'prepare\\n'");
   assert.equal(config.tasks.prepare.cmds, undefined);
   assert.equal(config.tasks.aggregate.cmds, undefined);
+
+  for (const field of ['preCmds', 'postCmds', 'banner', 'terminalStatus']) {
+    assert.equal(config.tasks.wrapped[field], undefined, `${field} must not leak into Taskfile.yml`);
+  }
 });
 
-test('redirected output stays clean even with always, and failures still fail', () => {
-  for (const mode of ['auto', 'always']) {
-    const result = run('example', { mode });
+test('preCmds, postCmds, and banner run in order and fail-fast on error', () => {
+  const ok = run('wrapped');
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.stdout, '=== Banner ===\npre\nmain\npost\n');
+
+  const fail = run('wrapped-fail');
+  assert.notEqual(fail.status, 0);
+  assert.equal(fail.stdout, 'pre\n');
+});
+
+test('dependencies, aliases, and failure exit codes work with upstream go-task', () => {
+  for (const name of ['example', 'alias', 'aggregate']) {
+    const result = run(name);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, 'prepare\nbody\n');
-    assert.deepEqual(reports(result.stdout + result.stderr), []);
   }
-  assert.notEqual(run('failure').status, 0);
+  const fail = run('failure');
+  assert.equal(fail.status, 201); // go-task wraps command exit code or exits non-zero
 });
 
-test('native status reports execution and completion', () => {
-  for (const name of ['example', 'alias', 'aggregate']) {
-    const result = run(name, { terminal: true });
-    assert.equal(result.status, 0, result.stdout + result.stderr);
-    const status = reports(result.stdout);
-    assert.ok(status.some(report => report.includes('state=working')), result.stdout);
-    assert.ok(status.some(report => report.includes('state=done')), result.stdout);
-    for (const report of status) {
-      const fields = Object.fromEntries(report.split(':').map(field => field.split('=')));
-      if (fields.state === 'clear') {
-        assert.ok(fields.id, 'cleanup must target a record, not the terminal root');
-      } else {
-        assert.equal(fields.app, 'task');
-      }
-    }
-    assert.ok(result.stdout.includes('prepare'));
-    assert.ok(result.stdout.includes('body'));
-  }
-});
+test('optional terminalStatus emits OSC 0 and OSC 7501 only on non-CI non-dumb TTYs', () => {
+  const redirected = run('with-status', { terminal: false });
+  assert.equal(redirected.status, 0, redirected.stderr);
+  assert.equal(redirected.stdout, 'status-body\n');
+  assert.deepEqual(osc7501(redirected.stdout + redirected.stderr), []);
+  assert.deepEqual(osc0(redirected.stdout + redirected.stderr), []);
 
-test('native status reports failures', () => {
-  const result = run('failure', { terminal: true });
-  assert.ok(reports(result.stdout).some(report => report.includes('state=error')), result.stdout);
-});
+  const tty = run('with-status', { terminal: true });
+  assert.equal(tty.status, 0, tty.stdout + tty.stderr);
+  assert.ok(osc0(tty.stdout + tty.stderr).includes('task with-status'), tty.stdout);
+  const reports = osc7501(tty.stdout + tty.stderr);
+  assert.ok(reports.includes('state=working:app=task'), tty.stdout);
+  assert.ok(reports.includes('state=clear:app=task'), tty.stdout);
 
-test('never, CI, and dumb terminals suppress automatic status', () => {
-  for (const options of [{ mode: 'never' }, { env: { CI: 'true' } }, { env: { TERM: 'dumb' } }]) {
-    const result = run('example', { terminal: true, ...options });
-    assert.equal(result.status, 0, result.stdout + result.stderr);
-    assert.deepEqual(reports(result.stdout), []);
+  for (const env of [{ CI: 'true' }, { TERM: 'dumb' }]) {
+    const suppressed = run('with-status', { terminal: true, env });
+    assert.equal(suppressed.status, 0, suppressed.stdout + suppressed.stderr);
+    assert.deepEqual(osc7501(suppressed.stdout + suppressed.stderr), []);
+    assert.deepEqual(osc0(suppressed.stdout + suppressed.stderr), []);
   }
 });
 
 test('up-to-date tasks are not forced to execute', () => {
-  const result = run('cached', { terminal: true });
-  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const result = run('cached');
+  assert.equal(result.status, 0, result.stderr);
   assert.ok(!result.stdout.includes('exit 99'));
+});
+
+test('format-json is nullglob-safe in an empty directory', () => {
+  const emptyDir = mkdtempSync(join(tmpdir(), 'taskfile-nullglob-'));
+  try {
+    const result = run('format-json', { cwd: emptyDir });
+    assert.equal(result.status, 0, result.stderr);
+  } finally {
+    rmSync(emptyDir, { recursive: true, force: true });
+  }
 });

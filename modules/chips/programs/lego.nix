@@ -1,15 +1,33 @@
 {
-  system,
   pkgs,
   lib,
   config,
   ...
-}:
-with lib; let
+}: let
+  inherit (lib) concatMap concatStringsSep escapeShellArg escapeShellArgs filter hasInfix hasPrefix length mapAttrsToList mkDefault mkEnableOption mkIf mkMerge mkOption optional optionalString optionals pipe sort types unique;
   cfg = config.programs.lego;
 
-  domains = pipe cfg.domains [
-    (domains: sort builtins.lessThan domains)
+  managedDomains = concatLists:
+    concatLists (
+      mapAttrsToList (_: svc:
+        if svc.enable
+        then
+          map (route:
+            if route.host != null
+            then route.host
+            else if route.subdomain != null
+            then "${route.subdomain}.${config.project.domainSuffix}"
+            else config.project.domainSuffix)
+          (filter (r: r.protocol == "http" || r.protocol == "https") svc.routes)
+        else [])
+      (config.services.managed or {})
+    );
+
+  haproxyDomains = mapAttrsToList (_: vh: vh.host) (config.services.haproxy.virtualHosts or {});
+
+  domains = pipe (cfg.domains ++ optionals cfg.autoDomains ((managedDomains lib.concatLists) ++ haproxyDomains)) [
+    (filter (d: d != ""))
+    (sort builtins.lessThan)
     unique
   ];
 
@@ -25,35 +43,40 @@ with lib; let
       cfg.email
       "--path"
       certStoreDir
-      "--dns.resolvers"
-      "1.1.1.1:53"
-      "--dns.resolvers"
-      "8.8.8.8:53"
     ]
-    ++ (optionals cfg.acceptTermsOfService ["--accept-tos"])
+    ++ concatMap (r: ["--dns.resolvers" r]) cfg.dnsResolvers
+    ++ optionals cfg.acceptTermsOfService ["--accept-tos"]
     ++ cfg.additionalArgs
   );
 
-  # via: nixos/modules/security/acme.nix
   legoEnsureCerts = pkgs.writeShellScriptBin "lego-ensure-certs" ''
         set -o errexit -o nounset -o pipefail
 
+        tmp_crt=""
+        tmp_key=""
+        tmp_pem=""
+        tmp_pem_dir=""
+        cleanup() {
+          ${pkgs.coreutils}/bin/rm -rf "''${tmp_crt:-}" "''${tmp_key:-}" "''${tmp_pem:-}" "''${tmp_pem_dir:-}"
+        }
+        trap cleanup EXIT INT TERM
+
         ${optionalString (cfg.envFile != null) ''
-      if [ ! -f "${cfg.envFile}" ]; then
-        echo "Environment file not found: ${cfg.envFile}" >&2
-        exit 0
+      if [ ! -f ${escapeShellArg cfg.envFile} ]; then
+        echo "lego: environment file not found: ${cfg.envFile}" >&2
+        exit 1
       fi
 
       set -o allexport
-      source ${cfg.envFile}
+      source ${escapeShellArg cfg.envFile}
       set +o allexport
     ''}
 
-        mkdir -p ${outDir} ${certStoreDir}
+        ${pkgs.coreutils}/bin/mkdir -p ${escapeShellArg outDir} ${escapeShellArg certStoreDir}
 
         # Serialize concurrent invocations (e.g. parallel task runs) so we
         # don't race ACME challenges and trip "authorization must be pending".
-        exec 9>${outDir}/.lego.lock
+        exec 9>${escapeShellArg "${outDir}/.lego.lock"}
         ${pkgs.flock}/bin/flock -x 9
 
         if [ "${toString (length domains)}" -eq 0 ]; then
@@ -77,13 +100,16 @@ with lib; let
           local crt="$1"
           local domain="$2"
           ${pkgs.openssl}/bin/openssl x509 -in "$crt" -noout -ext subjectAltName 2>/dev/null \
-            | ${pkgs.gnugrep}/bin/grep -F "DNS:$domain" >/dev/null
+            | ${pkgs.coreutils}/bin/tr ',' '\n' \
+            | ${pkgs.gnused}/bin/sed 's/^[[:space:]]*//;s/[[:space:]]*$//' \
+            | ${pkgs.gnugrep}/bin/grep -Fxq "DNS:$domain"
         }
 
         ensure_domain_cert() {
           local domain="$1"
           local key_name="$2"
           local crt="${certStoreDir}/certificates/$key_name.crt"
+          local key="${certStoreDir}/certificates/$key_name.key"
           local renew_days
           local renew_seconds
           local action=run
@@ -91,7 +117,7 @@ with lib; let
 
           renew_days="$(renew_days_for_domain "$domain")"
 
-          if [ -s "$crt" ] && cert_covers_domain "$crt" "$domain"; then
+          if [ -s "$crt" ] && [ -s "$key" ] && cert_covers_domain "$crt" "$domain"; then
             renew_seconds=$((renew_days * 86400))
 
             if ${pkgs.openssl}/bin/openssl x509 -checkend "$renew_seconds" -noout -in "$crt" >/dev/null 2>&1; then
@@ -108,7 +134,8 @@ with lib; let
           fi
 
           if ! ${cfg.pkg}/bin/lego "''${lego_args[@]}"; then
-            echo "lego: certificate $action failed for $domain; continuing without fresh cert" >&2
+            echo "lego: certificate $action failed for $domain" >&2
+            return 1
           fi
         }
 
@@ -117,26 +144,23 @@ with lib; let
           local key_file=${escapeShellArg cfg.keyFile}
           local pem_file=${escapeShellArg cfg.pemFile}
           local pem_dir=${escapeShellArg cfg.pemDirectory}
-          local tmp_crt
-          local tmp_key
-          local tmp_pem
-          local tmp_pem_dir
+          local old_pem_dir
           local missing=0
           local changed=0
 
           ${pkgs.coreutils}/bin/mkdir -p \
             "$(${pkgs.coreutils}/bin/dirname "$cert_file")" \
             "$(${pkgs.coreutils}/bin/dirname "$key_file")" \
-            "$(${pkgs.coreutils}/bin/dirname "$pem_file")" \
-            "$pem_dir"
+            "$(${pkgs.coreutils}/bin/dirname "$pem_file")"
 
-      tmp_crt="$(${pkgs.coreutils}/bin/mktemp "${outDir}/.lego.crt.XXXXXX")"
-      tmp_key="$(${pkgs.coreutils}/bin/mktemp "${outDir}/.lego.key.XXXXXX")"
-      tmp_pem="$(${pkgs.coreutils}/bin/mktemp "${outDir}/.lego.pem.XXXXXX")"
-      tmp_pem_dir="$(${pkgs.coreutils}/bin/mktemp -d "${outDir}/.lego.pemdir.XXXXXX")"
+          tmp_crt="$(${pkgs.coreutils}/bin/mktemp ${escapeShellArg "${outDir}/.lego.crt.XXXXXX"})"
+          tmp_key="$(${pkgs.coreutils}/bin/mktemp ${escapeShellArg "${outDir}/.lego.key.XXXXXX"})"
+          tmp_pem="$(${pkgs.coreutils}/bin/mktemp ${escapeShellArg "${outDir}/.lego.pem.XXXXXX"})"
+          tmp_pem_dir="$(${pkgs.coreutils}/bin/mktemp -d ${escapeShellArg "${outDir}/.lego.pemdir.XXXXXX"})"
+          ${pkgs.coreutils}/bin/chmod 0700 "$tmp_pem_dir"
 
-      while IFS=$'\t' read -r domain key_name; do
-        local crt="${certStoreDir}/certificates/$key_name.crt"
+          while IFS=$'\t' read -r domain key_name; do
+            local crt="${certStoreDir}/certificates/$key_name.crt"
             local key="${certStoreDir}/certificates/$key_name.key"
             local domain_pem="$tmp_pem_dir/$key_name.pem"
 
@@ -145,9 +169,18 @@ with lib; let
               ${pkgs.coreutils}/bin/printf '\n' >> "$tmp_crt"
               ${pkgs.coreutils}/bin/cat "$key" >> "$tmp_key"
               ${pkgs.coreutils}/bin/printf '\n' >> "$tmp_key"
-              ${pkgs.coreutils}/bin/cat "$crt" "$key" >> "$tmp_pem"
-              ${pkgs.coreutils}/bin/printf '\n' >> "$tmp_pem"
-              ${pkgs.coreutils}/bin/cat "$crt" "$key" > "$domain_pem"
+              {
+                ${pkgs.coreutils}/bin/cat "$crt"
+                ${pkgs.coreutils}/bin/printf '\n'
+                ${pkgs.coreutils}/bin/cat "$key"
+                ${pkgs.coreutils}/bin/printf '\n'
+              } >> "$tmp_pem"
+              {
+                ${pkgs.coreutils}/bin/cat "$crt"
+                ${pkgs.coreutils}/bin/printf '\n'
+                ${pkgs.coreutils}/bin/cat "$key"
+                ${pkgs.coreutils}/bin/printf '\n'
+              } > "$domain_pem"
               ${pkgs.coreutils}/bin/chmod 0600 "$domain_pem"
             else
               echo "lego: missing certificate or key for $domain; leaving merged certificate unchanged" >&2
@@ -157,140 +190,173 @@ with lib; let
     ${domainPlan}
     LEGO_DOMAINS
 
-      if [ "$missing" -ne 0 ]; then
-        ${pkgs.coreutils}/bin/rm -rf "$tmp_crt" "$tmp_key" "$tmp_pem" "$tmp_pem_dir"
-        return 0
-      fi
+          if [ "$missing" -ne 0 ]; then
+            return 1
+          fi
 
-          if ! ${pkgs.diffutils}/bin/cmp -s "$tmp_crt" "$cert_file"; then
+          if ! ${pkgs.diffutils}/bin/cmp -s "$tmp_crt" "$cert_file" 2>/dev/null; then
             ${pkgs.coreutils}/bin/install -m 0644 "$tmp_crt" "$cert_file"
             changed=1
           fi
 
-          if ! ${pkgs.diffutils}/bin/cmp -s "$tmp_key" "$key_file"; then
+          if ! ${pkgs.diffutils}/bin/cmp -s "$tmp_key" "$key_file" 2>/dev/null; then
             ${pkgs.coreutils}/bin/install -m 0600 "$tmp_key" "$key_file"
             changed=1
           fi
 
-          if ! ${pkgs.diffutils}/bin/cmp -s "$tmp_pem" "$pem_file"; then
+          if ! ${pkgs.diffutils}/bin/cmp -s "$tmp_pem" "$pem_file" 2>/dev/null; then
             ${pkgs.coreutils}/bin/install -m 0600 "$tmp_pem" "$pem_file"
             changed=1
           fi
 
-          if ! ${pkgs.diffutils}/bin/diff -qr "$tmp_pem_dir" "$pem_dir" >/dev/null 2>&1; then
-            ${pkgs.coreutils}/bin/rm -rf "$pem_dir"
-            ${pkgs.coreutils}/bin/mkdir -p "$pem_dir"
-            ${pkgs.coreutils}/bin/cp -p "$tmp_pem_dir"/*.pem "$pem_dir"/
+          if [ ! -d "$pem_dir" ] || ! ${pkgs.diffutils}/bin/diff -qr "$tmp_pem_dir" "$pem_dir" >/dev/null 2>&1; then
+            if [ -d "$pem_dir" ]; then
+              old_pem_dir="${outDir}/.lego.pemdir.old.$$"
+              ${pkgs.coreutils}/bin/rm -rf "$old_pem_dir"
+              ${pkgs.coreutils}/bin/mv "$pem_dir" "$old_pem_dir"
+              ${pkgs.coreutils}/bin/mv "$tmp_pem_dir" "$pem_dir"
+              tmp_pem_dir=""
+              ${pkgs.coreutils}/bin/rm -rf "$old_pem_dir"
+            else
+              ${pkgs.coreutils}/bin/mv "$tmp_pem_dir" "$pem_dir"
+              tmp_pem_dir=""
+            fi
             changed=1
           fi
 
-      if [ "$changed" -ne 0 ]; then
-        true
-        ${cfg.runHooks}
-      fi
+          if [ "$changed" -ne 0 ]; then
+            true
+            ${cfg.runHooks}
+          fi
+        }
 
-      ${pkgs.coreutils}/bin/rm -rf "$tmp_crt" "$tmp_key" "$tmp_pem" "$tmp_pem_dir"
-    }
-
+        ensure_failed=0
         while IFS=$'\t' read -r domain key_name; do
-          ensure_domain_cert "$domain" "$key_name"
+          if ! ensure_domain_cert "$domain" "$key_name"; then
+            ensure_failed=1
+          fi
         done <<'LEGO_DOMAINS'
     ${domainPlan}
     LEGO_DOMAINS
 
-        merge_certs
+        merge_failed=0
+        if ! merge_certs; then
+          merge_failed=1
+        fi
+
+        if [ "$ensure_failed" -ne 0 ] || [ "$merge_failed" -ne 0 ]; then
+          exit 1
+        fi
   '';
 in {
-  options = with types; {
-    programs.lego = {
-      enable = mkEnableOption "Enable Let’s Encrypt client.";
+  options.programs.lego = with types; {
+    enable = mkEnableOption "Enable Let's Encrypt client.";
 
-      acceptTermsOfService = mkEnableOption "By setting this flag to true you indicate that you accept the current Let's Encrypt terms of service.";
+    acceptTermsOfService = mkEnableOption "By setting this flag to true you indicate that you accept the current Let's Encrypt terms of service.";
 
-      pkg = mkOption {
-        type = package;
-        default = pkgs.lego;
-      };
+    pkg = mkOption {
+      type = package;
+      default = pkgs.lego;
+    };
 
-      email = mkOption {type = str;};
+    email = mkOption {type = str;};
 
-      domains = mkOption {
-        type = listOf str;
-        default = ["*.${config.project.domainSuffix}"];
-      };
+    domains = mkOption {
+      type = listOf str;
+      default = ["*.${config.project.domainSuffix}"];
+    };
 
-      additionalArgs = mkOption {
-        type = listOf str;
-        default = [];
-      };
+    autoDomains = mkOption {
+      type = bool;
+      default = true;
+      description = "Automatically collect certificate domains from services.managed routes and services.haproxy.virtualHosts.";
+    };
 
-      renewDays = mkOption {
-        type = ints.positive;
-        default = 30;
-        description = "Start renewing certificates this many days before expiry.";
-      };
+    dnsResolvers = mkOption {
+      type = listOf str;
+      default = ["1.1.1.1:53" "8.8.8.8:53"];
+      description = "DNS resolvers passed to lego via --dns.resolvers.";
+    };
 
-      renewStaggerDays = mkOption {
-        type = ints.unsigned;
-        default = 14;
-        description = "Add a deterministic per-domain renewal offset of up to this many days.";
-      };
+    additionalArgs = mkOption {
+      type = listOf str;
+      default = [];
+    };
 
-      envFile = mkOption {
-        type = nullOr path;
-        default = null;
-      };
+    renewDays = mkOption {
+      type = ints.positive;
+      default = 30;
+      description = "Start renewing certificates this many days before expiry.";
+    };
 
-      runHooks = mkOption {
-        type = lines;
-        default = "";
-      };
+    renewStaggerDays = mkOption {
+      type = ints.unsigned;
+      default = 14;
+      description = "Add a deterministic per-domain renewal offset of up to this many days.";
+    };
 
-      keyFile = mkOption {
-        type = nullOr path;
-        default = config.dir.data + "/lego.key";
-        readOnly = true;
-      };
+    envFile = mkOption {
+      type = nullOr str;
+      default = null;
+      description = "Runtime path to environment file containing ACME/DNS credentials. Must not reside in /nix/store/.";
+    };
 
-      certFile = mkOption {
-        type = nullOr path;
-        default = config.dir.data + "/lego.crt";
-        readOnly = true;
-      };
+    runHooks = mkOption {
+      type = lines;
+      default = "";
+    };
 
-      pemFile = mkOption {
-        type = nullOr path;
-        default = config.dir.data + "/lego.pem";
-        readOnly = true;
-      };
+    keyFile = mkOption {
+      type = str;
+      default = config.dir.data + "/lego.key";
+      readOnly = true;
+    };
 
-      pemDirectory = mkOption {
-        type = path;
-        default = pemDir;
-        readOnly = true;
-        description = "Directory containing one combined certificate and key PEM per configured domain.";
-      };
+    certFile = mkOption {
+      type = str;
+      default = config.dir.data + "/lego.crt";
+      readOnly = true;
+    };
+
+    pemFile = mkOption {
+      type = str;
+      default = config.dir.data + "/lego.pem";
+      readOnly = true;
+    };
+
+    pemDirectory = mkOption {
+      type = str;
+      default = pemDir;
+      readOnly = true;
+      description = "Directory containing one combined certificate and key PEM per configured domain.";
     };
   };
 
-  config = {
-    devShell = mkIf cfg.enable {
-      contents = [legoEnsureCerts];
-    };
+  config = mkMerge [
+    {
+      assertions = [
+        {
+          assertion = !(cfg.enable && cfg.envFile != null && (hasPrefix "/nix/store/" cfg.envFile || hasInfix "/nix/store/" cfg.envFile));
+          message = "programs.lego.envFile must be a runtime path string, not a /nix/store path: ${toString cfg.envFile}";
+        }
+      ];
+    }
 
-    programs.taskfile = mkIf (cfg.enable && cfg.domains != []) {
-      enable = mkDefault true;
-      config.tasks = {
-        lego-renew = {
-          desc = "Renew Lego Certificates";
-          cmds = ["${legoEnsureCerts}/bin/lego-ensure-certs"];
+    (mkIf cfg.enable {
+      devShell.contents = [legoEnsureCerts];
+    })
+
+    (mkIf (cfg.enable && domains != []) {
+      programs.taskfile = {
+        enable = mkDefault true;
+        config.tasks = {
+          lego-renew = {
+            desc = "Renew Lego Certificates";
+            cmds = ["${legoEnsureCerts}/bin/lego-ensure-certs"];
+          };
+          dev.deps = ["lego-renew"];
         };
-        dev.deps = ["lego-renew"];
       };
-    };
-
-    #    outputs.apps.go = {
-    #      program = "${cfg.pkg}/bin/go";
-    #    };
-  };
+    })
+  ];
 }

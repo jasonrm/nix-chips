@@ -1,22 +1,25 @@
 {
-  system,
   pkgs,
   lib,
   config,
   ...
-}:
-with lib; let
+}: let
+  inherit (lib) escapeShellArg filterAttrs mkDefault mkEnableOption mkIf mkOption optionalString types;
   cfg = config.programs.lefthook;
 
-  # Drop commands with no `run` (e.g. consumer-declared `skip = true` stubs for
-  # commands chips never defined). Without this, builtins.toJSON below would
-  # serialize a command missing its required `run` field, and lefthook itself
-  # rejects such entries — better to omit than emit invalid YAML.
-  pruneHook = hook:
-    hook
+  yamlFormat = pkgs.formats.yaml {};
+
+  pruneCommand = c: filterAttrs (_: v: v != null) c;
+
+  pruneHook = hook: let
+    cleaned = filterAttrs (_: v: v != null) hook;
+    cmds = filterAttrs (_: c: c.run != null) (hook.commands or {});
+  in
+    cleaned
     // {
-      commands = lib.filterAttrs (_: c: c.run != null) (hook.commands or {});
+      commands = lib.mapAttrs (_: pruneCommand) cmds;
     };
+
   prunedConfig =
     cfg.config
     // {
@@ -24,7 +27,7 @@ with lib; let
       pre-push = pruneHook cfg.config.pre-push;
     };
 
-  leftHookConfigFile = pkgs.writeText "lefthook.yml" (builtins.toJSON prunedConfig);
+  leftHookConfigFile = yamlFormat.generate "lefthook.yml" prunedConfig;
 
   lefthookCommand = with types; {
     options = {
@@ -41,7 +44,7 @@ with lib; let
         default = false;
       };
       root = mkOption {
-        type = nullOr path;
+        type = nullOr str;
         default = null;
       };
       stage_fixed = mkOption {
@@ -53,8 +56,18 @@ with lib; let
 
   lefthookConfig = with types; {
     options = {
-      commands = mkOption {type = nullOr (attrsOf (submodule lefthookCommand));};
-      parallel = mkOption {type = nullOr bool;};
+      commands = mkOption {
+        type = nullOr (attrsOf (submodule lefthookCommand));
+        default = {};
+      };
+      parallel = mkOption {
+        type = nullOr bool;
+        default = null;
+      };
+      piped = mkOption {
+        type = nullOr bool;
+        default = null;
+      };
     };
   };
 
@@ -75,33 +88,31 @@ with lib; let
     };
   };
 in {
-  options = {
-    programs.lefthook = with types; {
-      enable = mkEnableOption "lefthook support";
-      config = mkOption {
-        type = submodule lefthookGlobalConfig;
-        default = {};
-      };
-      filename = mkOption {
-        type = str;
-        default = "lefthook.yml";
-      };
-      addToGitIgnore = mkOption {
-        type = bool;
-        default = false;
-      };
+  options.programs.lefthook = with types; {
+    enable = mkEnableOption "lefthook support";
+    config = mkOption {
+      type = submodule lefthookGlobalConfig;
+      default = {};
+    };
+    filename = mkOption {
+      type = str;
+      default = "lefthook.yml";
+    };
+    addToGitIgnore = mkOption {
+      type = bool;
+      default = false;
     };
   };
 
   config = mkIf cfg.enable {
     programs.taskfile.enable = mkDefault true;
     programs.taskfile.config.tasks = {
-      check-unresovled-conflicts = {
+      check-unresolved-conflicts = {
         desc = "Check For Unresolved Git Conflicts";
         cmds = [
           ''
             if ${pkgs.jujutsu}/bin/jj root >/dev/null 2>&1; then
-              if ${pkgs.jujutsu}/bin/jj resolve --list 2>/dev/null; then
+              if ${pkgs.jujutsu}/bin/jj resolve --list 2>/dev/null | ${pkgs.gnugrep}/bin/grep -q .; then
                 exit 1
               fi
             else
@@ -112,17 +123,31 @@ in {
       };
       check-gitleaks-detect = {
         desc = "Check For Secrets In Git History";
-        cmds = [''${pkgs.gitleaks}/bin/gitleaks --baseline-path gitleaks-report.json detect -v''];
+        cmds = [
+          ''
+            if [ -f gitleaks-report.json ]; then
+              exec ${pkgs.gitleaks}/bin/gitleaks --baseline-path gitleaks-report.json detect -v
+            else
+              exec ${pkgs.gitleaks}/bin/gitleaks detect -v
+            fi
+          ''
+        ];
       };
       check-gitleaks-protect = {
-        desc = "Check For Secrets In Git History";
+        desc = "Check For Secrets In Staged Changes";
         cmds = [
-          ''${pkgs.gitleaks}/bin/gitleaks --baseline-path gitleaks-report.json protect --staged -v''
+          ''
+            if [ -f gitleaks-report.json ]; then
+              exec ${pkgs.gitleaks}/bin/gitleaks --baseline-path gitleaks-report.json protect --staged -v
+            else
+              exec ${pkgs.gitleaks}/bin/gitleaks protect --staged -v
+            fi
+          ''
         ];
       };
 
       check = {
-        deps = ["check-unresovled-conflicts"];
+        deps = ["check-unresolved-conflicts"];
       };
     };
 
@@ -141,7 +166,17 @@ in {
           };
           jpegtran = {
             glob = mkDefault "*.{jpg,jpeg}";
-            run = mkDefault "for FILE in {staged_files}; do ${pkgs.libjpeg}/bin/jpegtran -copy none -optimize -progressive -outfile $FILE $FILE; done";
+            run = mkDefault ''
+              for FILE in {staged_files}; do
+                tmp="$(${pkgs.coreutils}/bin/mktemp "$FILE.XXXXXX")"
+                if ${pkgs.libjpeg}/bin/jpegtran -copy none -optimize -progressive -outfile "$tmp" "$FILE"; then
+                  ${pkgs.coreutils}/bin/mv "$tmp" "$FILE"
+                else
+                  ${pkgs.coreutils}/bin/rm -f "$tmp"
+                  exit 1
+                fi
+              done
+            '';
             stage_fixed = true;
           };
           oxipng = {
@@ -154,14 +189,15 @@ in {
             run = mkDefault "${pkgs.go-task}/bin/task format-json -- {staged_files}";
             stage_fixed = true;
           };
-          check-unresovled-conflicts = {
-            run = mkDefault "${pkgs.go-task}/bin/task check-unresovled-conflicts -- {staged_files}";
+          check-unresolved-conflicts = {
+            run = mkDefault "${pkgs.go-task}/bin/task check-unresolved-conflicts -- {staged_files}";
           };
           check-gitleaks-protect = {
             run = mkDefault "${pkgs.go-task}/bin/task check-gitleaks-protect";
           };
         };
-        parallel = true;
+        parallel = mkDefault false;
+        piped = mkDefault true;
       };
       pre-push = {
         commands = {
@@ -169,25 +205,34 @@ in {
             run = mkDefault "${pkgs.go-task}/bin/task check-gitleaks-detect";
           };
         };
-        parallel = true;
+        parallel = mkDefault true;
       };
     };
+
     devShell = {
       contents = [pkgs.lefthook];
-      shellHooks =
-        ''
-          if [ "$(readlink ${cfg.filename} 2>/dev/null)" != "${leftHookConfigFile}" ] || [ ! -e .git/hooks/pre-commit ]; then
-            ln -sf ${leftHookConfigFile} ${cfg.filename}
-            ${pkgs.lefthook}/bin/lefthook install
-          fi
-        ''
-        + optionalString cfg.addToGitIgnore ''
-          if [ -d .git ]; then
-            if ! grep -q "^${cfg.filename}$" .git/info/exclude; then
-             echo "${cfg.filename}" >> .git/info/exclude
+      hooks.lefthook = {
+        phase = "files";
+        script =
+          ''
+            git_hooks_dir="$(${pkgs.git}/bin/git rev-parse --git-path hooks 2>/dev/null || true)"
+            if [ "$(readlink ${escapeShellArg cfg.filename} 2>/dev/null || true)" != ${escapeShellArg "${leftHookConfigFile}"} ] || { [ -n "$git_hooks_dir" ] && [ ! -e "$git_hooks_dir/pre-commit" ]; }; then
+              ln -sf ${escapeShellArg "${leftHookConfigFile}"} ${escapeShellArg cfg.filename}
+              if ${pkgs.git}/bin/git rev-parse --git-dir >/dev/null 2>&1; then
+                ${pkgs.lefthook}/bin/lefthook install
+              fi
             fi
-          fi
-        '';
+          ''
+          + optionalString cfg.addToGitIgnore ''
+            if exclude_file="$(${pkgs.git}/bin/git rev-parse --git-path info/exclude 2>/dev/null)"; then
+              mkdir -p "$(dirname "$exclude_file")"
+              touch "$exclude_file"
+              if ! ${pkgs.gnugrep}/bin/grep -Fqx ${escapeShellArg cfg.filename} "$exclude_file"; then
+                printf '%s\n' ${escapeShellArg cfg.filename} >> "$exclude_file"
+              fi
+            fi
+          '';
+      };
     };
   };
 }

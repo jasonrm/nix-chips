@@ -3,11 +3,47 @@
   pkgs,
   config,
   ...
-}:
-with lib; let
+}: let
+  inherit (builtins) concatStringsSep;
+  inherit
+    (lib)
+    attrsets
+    concatLists
+    concatMapStringsSep
+    elem
+    escapeShellArg
+    escapeShellArgs
+    filter
+    filterAttrs
+    hasInfix
+    isAttrs
+    isList
+    mapAttrs
+    mapAttrsToList
+    mkDefault
+    mkEnableOption
+    mkIf
+    mkMerge
+    mkOption
+    optional
+    optionalAttrs
+    optionalString
+    optionals
+    replaceStrings
+    types
+    ;
+
   cfg = config.programs.supervisord;
 
-  inherit (builtins) concatStringsSep;
+  hasProjectDir = config.dir.project != null && config.dir.project != "/dev/null";
+  pidFileIni =
+    if hasProjectDir
+    then "${config.dir.data}/supervisord.pid"
+    else "%(ENV_SUPERVISORD_CWD)s/.chips/supervisord.pid";
+  logFileIni =
+    if hasProjectDir
+    then "${config.dir.log}/supervisord.log"
+    else "%(ENV_SUPERVISORD_CWD)s/.chips/logs/supervisord.log";
 
   syslogLogFile = "syslog @udp:${cfg.syslog.host}:${toString cfg.syslog.port}";
   appendSyslogLogFile = logFile:
@@ -15,8 +51,11 @@ with lib; let
     then logFile ++ [syslogLogFile]
     else [logFile syslogLogFile];
 
+  escapeIniPercent = replaceStrings ["%"] ["%%"];
+
   formatEnvEntry = programName: key: value: let
     hasNewline = s: hasInfix "\n" s || hasInfix "\r" s;
+    escapedValue = escapeIniPercent value;
     needsQuotes = s:
       s
       == ""
@@ -31,9 +70,82 @@ with lib; let
     then throw "programs.supervisord.programs.${programName}.environment.${key}: newlines are not allowed in supervisord environment values"
     else if hasInfix "\"" value
     then throw "programs.supervisord.programs.${programName}.environment.${key}: double quotes are not supported by supervisord-go environment parsing; use envFiles instead"
-    else if needsQuotes value
-    then "${key}=\"${value}\""
-    else "${key}=${value}";
+    else if needsQuotes escapedValue
+    then "${key}=\"${escapedValue}\""
+    else "${key}=${escapedValue}";
+
+  formatRawEnvEntry = programName: entry: let
+    hasNewline = s: hasInfix "\n" s || hasInfix "\r" s;
+  in
+    if hasNewline entry
+    then throw "programs.supervisord.programs.${programName}.environment: newlines are not allowed in supervisord environment values"
+    else escapeIniPercent entry;
+
+  mkDepReadinessCmds = depName: let
+    dep = cfg.programs.${depName} or null;
+    r =
+      if dep != null
+      then dep.readiness
+      else null;
+  in
+    optionals (r != null) (
+      optional (r.tcp != null) "${pkgs.wait4x}/bin/wait4x tcp ${escapeShellArg r.tcp} --timeout ${escapeShellArg r.timeout}"
+      ++ optional (r.http != null) "${pkgs.wait4x}/bin/wait4x http ${escapeShellArg r.http} --timeout ${escapeShellArg r.timeout}"
+      ++ optional (r.cmd != null) (let
+        readyScript = pkgs.writeShellScript "supervisord-ready-${depName}" r.cmd;
+      in "${pkgs.wait4x}/bin/wait4x exec ${escapeShellArg "${readyScript}"} --timeout ${escapeShellArg r.timeout}")
+    );
+
+  wrapCommandIfNeeded = name: attrs: rawCmd: let
+    waitSteps = concatLists (map mkDepReadinessCmds attrs.depends_on);
+    policy = attrs.restartPolicy;
+    needsWrapper = waitSteps != [] || policy != null;
+    wrapper = pkgs.writeShellScript "supervisord-wrap-${name}" ''
+      ${optionalString (waitSteps != []) ''
+        ${concatStringsSep "\n" waitSteps}
+      ''}
+      ${
+        if policy != null
+        then ''
+          set -u
+
+          trap 'exit 143' TERM
+          trap 'exit 130' INT
+
+          exits=()
+
+          while true; do
+            ${rawCmd}
+            status=$?
+            now="$(${pkgs.coreutils}/bin/date +%s)"
+            recent=()
+
+            for exited_at in "''${exits[@]}"; do
+              if [ $((now - exited_at)) -lt ${toString policy.windowSeconds} ]; then
+                recent+=("$exited_at")
+              fi
+            done
+
+            exits=("''${recent[@]}" "$now")
+
+            if [ "''${#exits[@]}" -gt ${toString policy.maxRestarts} ]; then
+              echo "${name} exited with status $status ''${#exits[@]} times within ${toString policy.windowSeconds}s; not restarting" >&2
+              exit "$status"
+            fi
+
+            echo "${name} exited with status $status; restarting in ${toString policy.pauseSeconds}s" >&2
+            ${pkgs.coreutils}/bin/sleep ${toString policy.pauseSeconds}
+          done
+        ''
+        else ''
+          exec ${rawCmd}
+        ''
+      }
+    '';
+  in
+    if needsWrapper
+    then "${wrapper}"
+    else rawCmd;
 
   wrapProgramAttrs = name: attrs: let
     shouldForwardToSyslog = cfg.syslog.enable && !(elem name cfg.syslog.excludePrograms);
@@ -49,23 +161,24 @@ with lib; let
     envList =
       if isAttrs programAttrs.environment
       then mapAttrsToList (formatEnvEntry name) programAttrs.environment
-      else programAttrs.environment;
-    commandStr =
+      else map (formatRawEnvEntry name) programAttrs.environment;
+    rawCommandStr =
       if isList programAttrs.command
       then escapeShellArgs programAttrs.command
-      else programAttrs.command;
+      else toString programAttrs.command;
+    commandStr = wrapCommandIfNeeded name programAttrs rawCommandStr;
   in
     programAttrs
     // {
       command = commandStr;
-      environment = cfg.programEnvironment ++ envList;
+      environment = (map escapeIniPercent cfg.programEnvironment) ++ envList;
     };
 
   programEntry = name: attrs: let
     programAttrs = wrapProgramAttrs name attrs;
   in ''
     [program:${name}]
-    ${generators.toKeyValue {} (mapAttrs prepProgramAttrs (filterAttrs programAttrFilter programAttrs))}
+    ${lib.generators.toKeyValue {} (mapAttrs prepProgramAttrs (filterAttrs programAttrFilter programAttrs))}
   '';
 
   programAttrFilter = n: v:
@@ -81,7 +194,7 @@ with lib; let
     then false
     else true;
 
-  prepProgramAttrs = name: value:
+  prepProgramAttrs = _name: value:
     if isList value
     then concatStringsSep "," (map toString value)
     else value;
@@ -102,18 +215,26 @@ with lib; let
 
   serverUrl = "http://${config.project.address}:${toString cfg.port}";
   configuration = pkgs.writeText "supervisord.ini" ''
+    [supervisord]
+    logfile=${logFileIni}
+    pidfile=${pidFileIni}
+
     [inet_http_server]
     port=${config.project.address}:${toString cfg.port}
 
     [supervisorctl]
     serverurl=${serverUrl}
 
-    ${(concatStringsSep "" programEntries)}
-    ${(concatStringsSep "" groupEntries)}
+    ${concatStringsSep "" programEntries}
+    ${concatStringsSep "" groupEntries}
   '';
 
   programOption = with types;
-    {name, ...}: {
+    {
+      name,
+      config,
+      ...
+    }: {
       options = {
         autostart = mkOption {
           type = bool;
@@ -122,7 +243,7 @@ with lib; let
         };
         autorestart = mkOption {
           type = either bool (enum ["unexpected"]);
-          default = true;
+          default = config.restartPolicy == null;
         };
         user = mkOption {
           type = nullOr str;
@@ -183,9 +304,10 @@ with lib; let
         directory = mkOption {
           type = nullOr str;
           default =
-            if config.dir.project != null && config.dir.project != "/dev/null"
+            if hasProjectDir
             then config.dir.data + "/${name}/run"
             else "%(ENV_SUPERVISORD_CWD)s";
+          defaultText = "<dir.data>/<name>/run when dir.project is set, else %(ENV_SUPERVISORD_CWD)s";
         };
         environment = mkOption {
           type = either (listOf str) (attrsOf str);
@@ -289,11 +411,33 @@ with lib; let
       };
     };
 
-  programRunDirectories = filter (v: v != null && v != "%(ENV_SUPERVISORD_CWD)s") (
-    attrsets.mapAttrsToList (
-      name: programOption: programOption.directory
-    )
-    cfg.programs
+  # Note: inside programOption submodule, `config` shadows top-level `config`!
+  # Fix directory default via outer `dirProjectData` binding below.
+  dirData = config.dir.data;
+
+  programOptionFixed = with types;
+    {
+      name,
+      config,
+      ...
+    }: let
+      base = programOption {inherit name config;};
+    in {
+      options =
+        base.options
+        // {
+          directory = mkOption {
+            type = nullOr str;
+            default =
+              if hasProjectDir
+              then "${dirData}/${name}/run"
+              else "%(ENV_SUPERVISORD_CWD)s";
+          };
+        };
+    };
+
+  programRunDirectories = filter (v: v != null && !(hasInfix "%(" v)) (
+    mapAttrsToList (_name: p: p.directory) cfg.programs
   );
 
   supervisord-debug = pkgs.writeShellScriptBin "supervisord-debug" ''
@@ -301,212 +445,199 @@ with lib; let
   '';
 
   supervisord = pkgs.writeShellScriptBin "supervisord" ''
-    ${optionalString (programRunDirectories != []) "${pkgs.coreutils}/bin/mkdir -p ${concatStringsSep " " (map escapeShellArg programRunDirectories)}"}
-    export SUPERVISORD_CWD="$(${pkgs.git}/bin/git rev-parse --show-toplevel 2>/dev/null || echo "$PWD")"
     if [ "''${1-}" = "ctl" ]; then
       shift
-      exec ${pkgs.supervisord-go}/bin/supervisord ctl -s ${escapeShellArg serverUrl} "$@"
+      exec ${cfg.pkg}/bin/supervisord ctl -s ${escapeShellArg serverUrl} "$@"
     fi
-    exec ${pkgs.supervisord-go}/bin/supervisord --configuration=${configuration} "$@"
+
+    export SUPERVISORD_CWD="$(${pkgs.git}/bin/git rev-parse --show-toplevel 2>/dev/null || ${pkgs.jujutsu}/bin/jj root 2>/dev/null || echo "$PWD")"
+
+    ${
+      if hasProjectDir
+      then ''
+        pid_file=${escapeShellArg "${config.dir.data}/supervisord.pid"}
+        log_file=${escapeShellArg "${config.dir.log}/supervisord.log"}
+      ''
+      else ''
+        pid_file="$SUPERVISORD_CWD/.chips/supervisord.pid"
+        log_file="$SUPERVISORD_CWD/.chips/logs/supervisord.log"
+      ''
+    }
+
+    ${pkgs.coreutils}/bin/mkdir -p \
+      "$(${pkgs.coreutils}/bin/dirname "$pid_file")" \
+      "$(${pkgs.coreutils}/bin/dirname "$log_file")" \
+      ${concatStringsSep " " (map escapeShellArg programRunDirectories)}
+
+    if [ -f "$pid_file" ]; then
+      existing_pid="$(${pkgs.coreutils}/bin/cat "$pid_file" 2>/dev/null || true)"
+      if [ -n "$existing_pid" ] && kill -0 "$existing_pid" 2>/dev/null; then
+        echo "supervisord is already running (pid $existing_pid, pidfile $pid_file)" >&2
+        exit 1
+      fi
+    fi
+
+    exec ${cfg.pkg}/bin/supervisord --configuration=${configuration} "$@"
   '';
 in {
-  imports = [
-    # paths to other modules
-  ];
-
-  options = with types; {
-    programs.supervisord = {
-      enable = mkEnableOption "use supervisord";
-      user = mkOption {
-        type = nullOr str;
-        default = "http";
+  options.programs.supervisord = with types; {
+    enable = mkEnableOption "use supervisord";
+    pkg = mkOption {
+      type = package;
+      default = pkgs.supervisord-go;
+      description = "Supervisord package.";
+    };
+    user = mkOption {
+      type = nullOr str;
+      default = "http";
+    };
+    group = mkOption {
+      type = nullOr str;
+      default = "http";
+    };
+    port = mkOption {
+      type = port;
+      default = config.ports.supervisord;
+    };
+    programs = mkOption {
+      default = {};
+      type = attrsOf (submodule programOptionFixed);
+    };
+    serviceMetadata = mkOption {
+      type = attrsOf (submodule {
+        options = {
+          bin = mkOption {
+            type = nullOr str;
+            default = null;
+          };
+          endpoint = mkOption {
+            type = nullOr str;
+            default = null;
+          };
+          ports = mkOption {
+            type = attrsOf port;
+            default = {};
+          };
+          urls = mkOption {
+            type = listOf str;
+            default = [];
+          };
+        };
+      });
+      default = {};
+      description = "Structured runtime service metadata serialized to CHIPS_SERVICES_CONFIG.";
+    };
+    groups = mkOption {
+      default = {};
+      type = attrsOf (listOf str);
+      description = ''
+        Named groups of supervised programs, emitted as [group:<name>]
+        sections. Programs stay addressable by their plain names; groups
+        additionally enable group operations (XML-RPC
+        start/stopProcessGroup) and grouping in the web UI and
+        GET /program/list.
+      '';
+    };
+    programEnvironment = mkOption {
+      type = listOf str;
+      default = [];
+      description = "Environment entries added to every supervised program.";
+    };
+    syslog = {
+      enable = mkOption {
+        type = bool;
+        default = false;
+        description = "Mirror supervised program stdout and stderr to a UDP syslog endpoint.";
       };
-      group = mkOption {
-        type = nullOr str;
-        default = "http";
+      host = mkOption {
+        type = str;
+        default = config.project.address;
+        description = "UDP syslog host used when supervisord syslog forwarding is enabled.";
       };
       port = mkOption {
-        type = int;
-        default = config.ports.supervisord;
+        type = port;
+        default = 514;
+        description = "UDP syslog port used when supervisord syslog forwarding is enabled.";
       };
-      programs = mkOption {
-        default = {};
-        type = attrsOf (submodule programOption);
-      };
-      serviceMetadata = mkOption {
-        type = attrsOf (submodule {
-          options = {
-            bin = mkOption {
-              type = nullOr str;
-              default = null;
-            };
-            endpoint = mkOption {
-              type = nullOr str;
-              default = null;
-            };
-            ports = mkOption {
-              type = attrsOf types.port;
-              default = {};
-            };
-            urls = mkOption {
-              type = listOf str;
-              default = [];
-            };
-          };
-        });
-        default = {};
-        description = "Structured runtime service metadata serialized to CHIPS_SERVICES_CONFIG.";
-      };
-      groups = mkOption {
-        default = {};
-        type = attrsOf (listOf str);
-        description = ''
-          Named groups of supervised programs, emitted as [group:<name>]
-          sections. Programs stay addressable by their plain names; groups
-          additionally enable group operations (XML-RPC
-          start/stopProcessGroup) and grouping in the web UI and
-          GET /program/list.
-        '';
-      };
-      programEnvironment = mkOption {
+      excludePrograms = mkOption {
         type = listOf str;
         default = [];
-        description = "Environment entries added to every supervised program.";
+        description = "Supervisord program names excluded from UDP syslog forwarding.";
       };
-      syslog = {
-        enable = mkOption {
-          type = bool;
-          default = false;
-          description = "Mirror supervised program stdout and stderr to a UDP syslog endpoint.";
-        };
-        host = mkOption {
-          type = str;
-          default = config.project.address;
-          description = "UDP syslog host used when supervisord syslog forwarding is enabled.";
-        };
-        port = mkOption {
-          type = int;
-          default = 514;
-          description = "UDP syslog port used when supervisord syslog forwarding is enabled.";
-        };
-        excludePrograms = mkOption {
-          type = listOf str;
-          default = [];
-          description = "Supervisord program names excluded from UDP syslog forwarding.";
-        };
-        facility = mkOption {
-          type = str;
-          default = "local7";
-          description = "Syslog facility for forwarded supervised program logs.";
-        };
-        stdoutPriority = mkOption {
-          type = str;
-          default = "info";
-          description = "Syslog priority for forwarded stdout logs.";
-        };
-        stderrPriority = mkOption {
-          type = str;
-          default = "err";
-          description = "Syslog priority for forwarded stderr logs.";
-        };
+      facility = mkOption {
+        type = str;
+        default = "local7";
+        description = "Syslog facility for forwarded supervised program logs.";
       };
+      stdoutPriority = mkOption {
+        type = str;
+        default = "info";
+        description = "Syslog priority for forwarded stdout logs.";
+      };
+      stderrPriority = mkOption {
+        type = str;
+        default = "err";
+        description = "Syslog priority for forwarded stderr logs.";
+      };
+    };
 
-      output = mkOption {
-        type = package;
-        readOnly = true;
-      };
+    output = mkOption {
+      type = package;
+      readOnly = true;
     };
   };
 
-  config = mkIf cfg.enable {
-    programs.supervisord.programs =
-      mapAttrs (
-        name: service: let
-          beforeServices = filter isString (
-            mapAttrsToList (
-              beforeName: service:
-                if (any (v: v == "${name}.service") service.before)
-                then beforeName
-                else null
-            )
-            config.systemd.services
-          );
-          afterServices = filter (v: hasAttrByPath [v] config.programs.supervisord.programs) (
-            map (removeSuffix ".service") service.after
-          );
-          baseEnvFile = pkgs.writeText "${name}.env" (
-            concatStringsSep "\n" (mapAttrsToList (name: value: "${name}=${value}") service.environment)
-          );
-          additionalEnv = (
-            optionals (hasAttrByPath ["serviceConfig" "EnvironmentFile"] service) (
-              map toString (
-                if service.serviceConfig.EnvironmentFile == null
-                then []
-                else if isList service.serviceConfig.EnvironmentFile
-                then service.serviceConfig.EnvironmentFile
-                else [service.serviceConfig.EnvironmentFile]
-              )
-            )
-          );
-        in
-          filterAttrs (n: v: v != {}) {
-            autostart = mkDefault (service.wantedBy != []);
-            command = mkDefault "${service.serviceConfig.ExecStart}";
-            depends_on = mkDefault (beforeServices ++ afterServices);
-            envFiles = [baseEnvFile] ++ additionalEnv;
-          }
-          // (optionalAttrs (hasAttrByPath ["serviceConfig" "WorkingDirectory"] service) {
-            directory = "${service.serviceConfig.WorkingDirectory}";
-          })
-          // (optionalAttrs (hasAttrByPath ["serviceConfig" "Type"] service) {
-            autorestart =
-              if service.serviceConfig.Type == "oneshot"
-              then false
-              else true;
-          })
-      )
-      config.systemd.services;
+  config = mkMerge [
+    (mkIf (cfg.enable || cfg.serviceMetadata != {}) {
+      devShell.env.CHIPS_SERVICES_CONFIG = builtins.toJSON cfg.serviceMetadata;
+    })
 
-    devShell = {
-      contents = [
-        supervisord
-        supervisord-debug
-      ];
-    };
-
-    programs.taskfile = {
-      enable = mkDefault true;
-      config.tasks.dev = {
-        desc = mkDefault "Run Development Services";
-        cmds = mkDefault ["${supervisord}/bin/supervisord"];
+    (mkIf cfg.enable {
+      ports.allocations.supervisord = {
+        port = cfg.port;
+        host = config.project.address;
+        owner = "programs.supervisord";
       };
-    };
 
-    programs.supervisord.output = supervisord;
+      devShell = {
+        contents = [
+          supervisord
+          supervisord-debug
+        ];
+      };
 
-    services.traefik = {
-      routers = {
-        supervisord = {
+      programs.taskfile = {
+        enable = mkDefault true;
+        config.tasks.dev = {
+          desc = mkDefault "Run Development Services";
+          cmds = mkDefault ["${supervisord}/bin/supervisord"];
+        };
+      };
+
+      programs.supervisord.output = supervisord;
+
+      services.traefik = mkIf (config.project.proxy == "traefik") {
+        routers.supervisord = {
           service = "supervisord";
           rule = "Host(`supervisord.${config.project.domainSuffix}`)";
         };
-      };
-      services = {
-        supervisord = {
+        services.supervisord = {
           loadBalancer.servers = [{url = serverUrl;}];
         };
       };
-    };
 
-    services.haproxy.virtualHosts.supervisord = {
-      host = "supervisord.${config.project.domainSuffix}";
-      backend = "supervisord";
-    };
-    services.haproxy.backends.supervisord.servers = [
-      {
-        name = "supervisord";
-        address = "${config.project.address}:${toString cfg.port}";
-      }
-    ];
-  };
+      services.haproxy = mkIf (config.project.proxy == "haproxy") {
+        virtualHosts.supervisord = {
+          host = "supervisord.${config.project.domainSuffix}";
+          backend = "supervisord";
+        };
+        backends.supervisord.servers = [
+          {
+            name = "supervisord";
+            address = "${config.project.address}:${toString cfg.port}";
+          }
+        ];
+      };
+    })
+  ];
 }

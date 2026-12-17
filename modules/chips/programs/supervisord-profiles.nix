@@ -2,11 +2,12 @@
   lib,
   config,
   ...
-}:
-with lib; let
+}: let
+  inherit (lib) attrValues concatLists concatStringsSep genAttrs listToAttrs mapAttrs mapAttrsToList mkDefault mkIf mkMerge mkOption types unique zipAttrs;
   cfg = config.project.profiles;
   metaCfg = config.project.metaProfiles;
   supervisord = "${config.programs.supervisord.output}/bin/supervisord";
+  allProfiles = mapAttrs (_: unique) (zipAttrs [cfg metaCfg]);
 in {
   options = with types; {
     project.profiles = mkOption {
@@ -14,7 +15,8 @@ in {
       default = {};
       description = ''
         Named groups of supervisord programs that start and stop together.
-        Modules add their programs to a profile; members never autostart.
+        Modules add their programs to a profile; members default to
+        `autostart = false` unless explicitly overridden.
         `task dev` boots only the core (non-profile) services; profiles are
         started on demand via `task dev:<profile>`, the admin dashboard,
         or `supervisord ctl`.
@@ -30,11 +32,6 @@ in {
         defined instead of setting this directly.
       '';
     };
-    # Sibling of programs.supervisord.programs rather than an option on the
-    # program submodule: program values transitively depend on
-    # systemd.services (chips derives programs from them), and nginx's
-    # service definition embeds the admin page that exports this data —
-    # reading tags out of program values is an infinite recursion.
     programs.supervisord.metaProfiles = mkOption {
       type = attrsOf (listOf str);
       default = {};
@@ -56,10 +53,12 @@ in {
     }
     (mkIf (cfg != {}) {
       programs.supervisord.groups = cfg;
-      programs.supervisord.programs = genAttrs (concatLists (attrValues cfg)) (name: {
-        autostart = mkForce false;
+      programs.supervisord.programs = genAttrs (concatLists (attrValues cfg)) (_: {
+        autostart = mkDefault false;
       });
-
+    })
+    (mkIf (config.programs.supervisord.enable && (cfg != {} || metaCfg != {})) {
+      programs.taskfile.enable = mkDefault true;
       programs.taskfile.config.tasks =
         {
           "dev:status" = {
@@ -83,7 +82,7 @@ in {
               };
             }
           ])
-          (cfg // metaCfg)));
+          allProfiles));
     })
   ];
 }
