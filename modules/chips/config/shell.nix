@@ -140,17 +140,21 @@ with lib; let
     set -o pipefail
 
     if [ "${boolToString cfg.requireProjectDirectory}" == "true" ]; then
-      EXPECTED_PROJECT_DIR=$(realpath "${config.dir.project}")
       ACTUAL_PROJECT_DIR=$(realpath "$PWD")
-      case "$ACTUAL_PROJECT_DIR/" in
-        "$EXPECTED_PROJECT_DIR"/*) ;;
-        *)
-          echo "Your devShell configuration has the wrong project directory."
-          echo "Expected: $EXPECTED_PROJECT_DIR (or a subdirectory)"
-          echo "Actual:   $ACTUAL_PROJECT_DIR"
-          return 1 2>/dev/null || exit 1
-          ;;
-      esac
+      IN_PROJECT_DIR=false
+      # -m: an allowed directory need not exist yet.
+      for EXPECTED_PROJECT_DIR in ${escapeShellArgs ([config.dir.project] ++ cfg.allowedProjectDirectories)}; do
+        EXPECTED_PROJECT_DIR=$(${coreutils}/realpath -m "$EXPECTED_PROJECT_DIR")
+        case "$ACTUAL_PROJECT_DIR/" in
+          "$EXPECTED_PROJECT_DIR"/*) IN_PROJECT_DIR=true ;;
+        esac
+      done
+      if [ "$IN_PROJECT_DIR" != true ]; then
+        echo "Your devShell configuration has the wrong project directory."
+        echo "Expected: ${concatStringsSep ", " ([config.dir.project] ++ cfg.allowedProjectDirectories)} (or a subdirectory)"
+        echo "Actual:   $ACTUAL_PROJECT_DIR"
+        return 1 2>/dev/null || exit 1
+      fi
     fi
 
     ${setupGate}
@@ -173,6 +177,17 @@ in {
       enable = mkEnableOption "Enable Developer Shell";
 
       requireProjectDirectory = mkEnableOption "Require the project directory to be set";
+
+      allowedProjectDirectories = mkOption {
+        type = listOf str;
+        default = [];
+        description = ''
+          Further directories, besides dir.project, where requireProjectDirectory
+          lets the shell start, along with their subdirectories: for example the
+          root that holds a project's out-of-tree workspaces. Setup hooks write
+          $PWD-relative files such as Taskfile.yml there too.
+        '';
+      };
 
       environment = mkOption {
         type = listOf str;
