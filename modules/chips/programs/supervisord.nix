@@ -15,6 +15,26 @@ with lib; let
     then logFile ++ [syslogLogFile]
     else [logFile syslogLogFile];
 
+  formatEnvEntry = programName: key: value: let
+    hasNewline = s: hasInfix "\n" s || hasInfix "\r" s;
+    needsQuotes = s:
+      s
+      == ""
+      || hasInfix "," s
+      || hasInfix "=" s
+      || hasInfix " " s
+      || hasInfix "\t" s;
+  in
+    if hasNewline key || hasInfix "=" key || hasInfix "," key || hasInfix " " key || hasInfix "\t" key
+    then throw "programs.supervisord.programs.${programName}.environment: invalid environment variable name ${builtins.toJSON key}"
+    else if hasNewline value
+    then throw "programs.supervisord.programs.${programName}.environment.${key}: newlines are not allowed in supervisord environment values"
+    else if hasInfix "\"" value
+    then throw "programs.supervisord.programs.${programName}.environment.${key}: double quotes are not supported by supervisord-go environment parsing; use envFiles instead"
+    else if needsQuotes value
+    then "${key}=\"${value}\""
+    else "${key}=${value}";
+
   wrapProgramAttrs = name: attrs: let
     shouldForwardToSyslog = cfg.syslog.enable && !(elem name cfg.syslog.excludePrograms);
     programAttrs =
@@ -26,10 +46,19 @@ with lib; let
         syslog_stdout_priority = cfg.syslog.stdoutPriority;
         syslog_stderr_priority = cfg.syslog.stderrPriority;
       };
+    envList =
+      if isAttrs programAttrs.environment
+      then mapAttrsToList (formatEnvEntry name) programAttrs.environment
+      else programAttrs.environment;
+    commandStr =
+      if isList programAttrs.command
+      then escapeShellArgs programAttrs.command
+      else programAttrs.command;
   in
     programAttrs
     // {
-      environment = cfg.programEnvironment ++ programAttrs.environment;
+      command = commandStr;
+      environment = cfg.programEnvironment ++ envList;
     };
 
   programEntry = name: attrs: let
@@ -40,7 +69,9 @@ with lib; let
   '';
 
   programAttrFilter = n: v:
-    if v == null
+    if elem n ["readiness" "restartPolicy"]
+    then false
+    else if v == null
     then false
     else if v == ""
     then false
@@ -90,7 +121,7 @@ with lib; let
           description = "Should the supervised command run on supervisord start? Defaults to true.";
         };
         autorestart = mkOption {
-          type = bool;
+          type = either bool (enum ["unexpected"]);
           default = true;
         };
         user = mkOption {
@@ -109,6 +140,7 @@ with lib; let
           type = oneOf [
             path
             str
+            (listOf str)
           ];
           description = "Command to supervise. It can be given as full path to executable or can be calculated via PATH variable. Command line parameters also should be supplied in this string.";
         };
@@ -151,12 +183,12 @@ with lib; let
         directory = mkOption {
           type = nullOr str;
           default =
-            if config.dir.project != "/dev/null"
+            if config.dir.project != null && config.dir.project != "/dev/null"
             then config.dir.data + "/${name}/run"
             else "%(ENV_SUPERVISORD_CWD)s";
         };
         environment = mkOption {
-          type = listOf str;
+          type = either (listOf str) (attrsOf str);
           default = [];
         };
         envFiles = mkOption {
@@ -171,6 +203,48 @@ with lib; let
         depends_on = mkOption {
           type = listOf str;
           default = [];
+        };
+        readiness = mkOption {
+          type = nullOr (submodule {
+            options = {
+              tcp = mkOption {
+                type = nullOr str;
+                default = null;
+              };
+              http = mkOption {
+                type = nullOr str;
+                default = null;
+              };
+              cmd = mkOption {
+                type = nullOr str;
+                default = null;
+              };
+              timeout = mkOption {
+                type = str;
+                default = "120s";
+              };
+            };
+          });
+          default = null;
+        };
+        restartPolicy = mkOption {
+          type = nullOr (submodule {
+            options = {
+              maxRestarts = mkOption {
+                type = ints.positive;
+                default = 3;
+              };
+              windowSeconds = mkOption {
+                type = ints.positive;
+                default = 60;
+              };
+              pauseSeconds = mkOption {
+                type = ints.unsigned;
+                default = 5;
+              };
+            };
+          });
+          default = null;
         };
         restartpause = mkOption {
           type = nullOr int;
@@ -258,6 +332,30 @@ in {
       programs = mkOption {
         default = {};
         type = attrsOf (submodule programOption);
+      };
+      serviceMetadata = mkOption {
+        type = attrsOf (submodule {
+          options = {
+            bin = mkOption {
+              type = nullOr str;
+              default = null;
+            };
+            endpoint = mkOption {
+              type = nullOr str;
+              default = null;
+            };
+            ports = mkOption {
+              type = attrsOf types.port;
+              default = {};
+            };
+            urls = mkOption {
+              type = listOf str;
+              default = [];
+            };
+          };
+        });
+        default = {};
+        description = "Structured runtime service metadata serialized to CHIPS_SERVICES_CONFIG.";
       };
       groups = mkOption {
         default = {};

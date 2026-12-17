@@ -6,7 +6,10 @@
   inherit (lib.filesystem) listFilesRecursive;
 
   onlyNix = baseName: (lib.hasSuffix ".nix" baseName);
-  nixFilesIn = directory: builtins.filter onlyNix (listFilesRecursive directory);
+  nixFilesIn = directory:
+    if builtins.pathExists directory
+    then builtins.filter onlyNix (listFilesRecursive directory)
+    else [];
 
   nixChipModules = nixFilesIn ../modules/chips;
   nixosShimModules = nixFilesIn ../modules/nixos-shims;

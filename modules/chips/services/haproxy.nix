@@ -4,7 +4,7 @@
   config,
   ...
 }: let
-  inherit (lib) concatMapStringsSep concatStringsSep mapAttrsToList mkIf mkMerge mkOption optionalString types;
+  inherit (lib) concatMapStringsSep concatStringsSep mapAttrsToList mkDefault mkIf mkMerge mkOption optionalString types;
 
   cfg = config.services.haproxy;
   legoCfg = config.programs.lego;
@@ -248,6 +248,7 @@ in {
 
   config = mkIf cfg.enable (mkMerge [
     {
+      services.haproxy.config = mkDefault "";
       programs.supervisord.programs.haproxy = {
         command =
           if pkgs.stdenv.isDarwin

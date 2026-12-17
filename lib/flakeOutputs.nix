@@ -2,7 +2,6 @@
   self,
   nixpkgs,
   nixpkgs-staging,
-  task-src,
   ...
 }: cfg:
 with nixpkgs.lib; let
@@ -64,12 +63,17 @@ with nixpkgs.lib; let
     imports = modules;
   };
 
+  optionalNixFilesIn = directory:
+    if builtins.pathExists directory
+    then nixFilesIn directory
+    else [];
+
   nixChipModules = nixFilesIn ../modules/chips ++ cfg.modules.chips;
-  nixosChipModules = nixFilesIn ../modules/nixos;
+  nixosChipModules = optionalNixFilesIn ../modules/nixos;
   nixosShimModules = nixFilesIn ../modules/nixos-shims;
-  darwinChipModules = nixFilesIn ../modules/nix-darwin;
-  sharedChipModules = nixFilesIn ../modules/shared;
-  homeManagerChipModules = nixFilesIn ../modules/home-manager;
+  darwinChipModules = optionalNixFilesIn ../modules/nix-darwin;
+  sharedChipModules = optionalNixFilesIn ../modules/shared;
+  homeManagerChipModules = optionalNixFilesIn ../modules/home-manager;
 
   chipsAppsDir = nixFilesIn ../apps;
 
@@ -123,9 +127,14 @@ with nixpkgs.lib; let
     system,
     modules ? [],
     extraSpecialArgs ? {},
-  }:
-    (evalModules {
-      inherit modules;
+  }: let
+    raw = evalModules {
+      modules =
+        [
+          (nixpkgs + "/lib/modules/generic/assertions.nix")
+          (nixpkgs + "/lib/modules/generic/meta-maintainers.nix")
+        ]
+        ++ modules;
       specialArgs =
         {
           inherit pkgs system;
@@ -136,7 +145,12 @@ with nixpkgs.lib; let
           targetPkgs = pkgsFor deployContext.targetSystem;
         }
         // extraSpecialArgs;
-    }).config;
+    };
+    failed = map (a: a.message) (filter (a: !a.assertion) raw.config.assertions);
+  in
+    if failed != []
+    then throw "\nFailed assertions:\n${concatMapStringsSep "\n" (m: "- ${m}") failed}"
+    else showWarnings raw.config.warnings raw.config;
 
   useDevShells = {
     devShellsDir,
@@ -180,12 +194,13 @@ with nixpkgs.lib; let
         pkgs = pkgsFor system;
       in {
         legacyPackages = foldl recursiveUpdate {} (
-          map (nixFile: {
-            dockerImages =
-              (evalChipsModules {
-                inherit pkgs system;
-                modules = modules ++ [nixFile];
-              }).dockerImages.output;
+          map (nixFile: let
+            evaluated = evalChipsModules {
+              inherit pkgs system;
+              modules = modules ++ [nixFile];
+            };
+          in {
+            dockerImages = builtins.seq evaluated evaluated.dockerImages.output;
           })
           nixFiles
         );
@@ -203,12 +218,13 @@ with nixpkgs.lib; let
         pkgs = pkgsFor system;
       in {
         legacyPackages = foldl recursiveUpdate {} (
-          map (nixFile: {
-            nomadJobs =
-              (evalChipsModules {
-                inherit pkgs system;
-                modules = modules ++ [nixFile];
-              }).nomadJobs.output;
+          map (nixFile: let
+            evaluated = evalChipsModules {
+              inherit pkgs system;
+              modules = modules ++ [nixFile];
+            };
+          in {
+            nomadJobs = builtins.seq evaluated evaluated.nomadJobs.output;
           })
           nixFiles
         );
@@ -245,20 +261,6 @@ with nixpkgs.lib; let
         checks
       );
     })).checks;
-
-  mkManual = {modules}:
-    (nixpkgs.lib.nixosSystem {
-      system = "x86_64-linux";
-      modules = [
-        (
-          {...}: {
-            config = {
-              documentation.nixos.extraModules = map toString modules;
-            };
-          }
-        )
-      ];
-    }).config.system.build.manual;
 
   useHomeConfigurations = {
     homeConfigurationsDir,
@@ -420,11 +422,6 @@ with nixpkgs.lib; let
         chips-deploy = final.writeShellScriptBin "deploy" ''
           exec ${final.bun}/bin/bun run ${../deploy}/cli.ts "$@"
         '';
-        go-task = (prev.go-task.override {buildGoModule = final.buildGo126Module;}).overrideAttrs {
-          version = "3.54.0-osc-7501";
-          src = task-src;
-          vendorHash = "sha256-9owxjtfbx6GAPGTiMJkCt8NAmWyhIUy7GhMYp4VGBrM=";
-        };
       })
     ]
     ++ cfg.nixpkgs.overlays
@@ -478,7 +475,7 @@ with nixpkgs.lib; let
   collectFromOutput = attrPath: output: let
     fromPath = getAttrFromPath attrPath;
   in
-    mapAttrs (n: v: mapAttrs (n: cfg: fromPath cfg) v) output;
+    mapAttrs (n: v: mapAttrs (n: cfg: builtins.seq cfg (fromPath cfg)) v) output;
 
   perSystemAttrs = eachSupportedSystem (
     system: let
@@ -504,39 +501,6 @@ with nixpkgs.lib; let
     devShells = collectFromOutput ["devShell" "output"] devShells;
     nixosModules.default = combineNixosModules (cfg.modules.nixos ++ projectNixosModules);
     overlays.default = overlay;
-    lib = {
-      manual = mkManual {modules = mergedNixosModules;};
-      arcanum = {
-        nixos =
-          mapAttrs (hostname: node: {
-            inherit (node.config.arcanum) files adminRecipients;
-          })
-          nixosConfigurations;
-        darwin =
-          mapAttrs (hostname: node: {
-            inherit (node.config.arcanum) files adminRecipients;
-          })
-          darwinConfigurations;
-        devShells =
-          mapAttrs (
-            system: value:
-              mapAttrs (userHost: config: {inherit (config.arcanum) files adminRecipients;}) value
-          )
-          devShells;
-        homeManager =
-          mapAttrs (
-            name: home: (mapAttrs (name: user: {
-                inherit (user.config.arcanum) files adminRecipients;
-              })
-              home.homeConfigurations)
-          )
-          homeConfigurations;
-        flake = {
-          files = cfg.arcanum.files or {};
-          adminRecipients = cfg.arcanum.adminRecipients or [];
-        };
-      };
-    };
   };
 in
   mergeOutputs [

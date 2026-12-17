@@ -27,6 +27,11 @@ in {
         type = str;
         default = "bitnix.dev";
       };
+      proxy = mkOption {
+        type = enum ["haproxy" "traefik" "none"];
+        default = "haproxy";
+        description = "Reverse proxy backend used for local development routing.";
+      };
       address = mkOption {
         type = str;
         default =

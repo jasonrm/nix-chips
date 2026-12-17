@@ -7,6 +7,7 @@
 }: let
   configShim = {
     systemd.path = "/dev/null";
+    systemd.defaultPath = [];
     # systemd doesn't work on non-linux so we need to replace it
     # with a harmless package that can be in the path of the supervisord programs
     systemd.package = pkgs.hello;

@@ -13,7 +13,7 @@ with lib; let
   envFile = pkgs.writeText "chips.shell.env" (concatStringsSep "\n" cfg.environment);
 
   coreutils = "${pkgs.coreutils}/bin";
-  isPwdData = config.dir.project == "/dev/null";
+  isPwdData = config.dir.project == null || config.dir.project == "/dev/null";
   dataDirInit =
     if isPwdData
     then ''__chips_data_dir="$PWD/.chips"''
@@ -143,7 +143,7 @@ with lib; let
       ACTUAL_PROJECT_DIR=$(realpath "$PWD")
       IN_PROJECT_DIR=false
       # -m: an allowed directory need not exist yet.
-      for EXPECTED_PROJECT_DIR in ${escapeShellArgs ([config.dir.project] ++ cfg.allowedProjectDirectories)}; do
+      for EXPECTED_PROJECT_DIR in ${escapeShellArgs ((optional (config.dir.project != null) config.dir.project) ++ cfg.allowedProjectDirectories)}; do
         EXPECTED_PROJECT_DIR=$(${coreutils}/realpath -m "$EXPECTED_PROJECT_DIR")
         case "$ACTUAL_PROJECT_DIR/" in
           "$EXPECTED_PROJECT_DIR"/*) IN_PROJECT_DIR=true ;;
@@ -151,7 +151,7 @@ with lib; let
       done
       if [ "$IN_PROJECT_DIR" != true ]; then
         echo "Your devShell configuration has the wrong project directory."
-        echo "Expected: ${concatStringsSep ", " ([config.dir.project] ++ cfg.allowedProjectDirectories)} (or a subdirectory)"
+        echo "Expected: ${concatStringsSep ", " ((optional (config.dir.project != null) config.dir.project) ++ cfg.allowedProjectDirectories)} (or a subdirectory)"
         echo "Actual:   $ACTUAL_PROJECT_DIR"
         return 1 2>/dev/null || exit 1
       fi
@@ -197,6 +197,52 @@ in {
       envFiles = mkOption {
         type = listOf path;
         default = [];
+      };
+
+      env = mkOption {
+        type = attrsOf str;
+        default = {};
+      };
+
+      pathAdditions = mkOption {
+        type = listOf str;
+        default = [];
+      };
+
+      hooks = mkOption {
+        type = attrsOf (submodule {
+          options = {
+            phase = mkOption {
+              type = enum ["dirs" "secrets" "files" "setup" "activate"];
+              default = "setup";
+            };
+            after = mkOption {
+              type = listOf str;
+              default = [];
+            };
+            before = mkOption {
+              type = listOf str;
+              default = [];
+            };
+            when = mkOption {
+              type = either (enum ["generation" "always"]) (submodule {
+                options.watchFiles = mkOption {
+                  type = listOf str;
+                  default = [];
+                };
+              });
+              default = "generation";
+            };
+            onError = mkOption {
+              type = enum ["fail" "warn"];
+              default = "fail";
+            };
+            script = mkOption {
+              type = lines;
+            };
+          };
+        });
+        default = {};
       };
 
       stdenv = mkOption {

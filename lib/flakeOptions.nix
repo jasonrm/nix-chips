@@ -169,12 +169,6 @@ in {
       description = "nix-darwin library, usually nix-darwin.lib.";
     };
 
-    arcanum = mkOption {
-      type = types.attrs;
-      default = {};
-      description = "Arcanum secret metadata exported under lib.arcanum.flake.";
-    };
-
     perSystem = mkOption {
       type = types.functionTo types.attrs;
       default = {...}: {};

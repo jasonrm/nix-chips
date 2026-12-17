@@ -1,1 +1,11 @@
 /.idea/
+.chips/
+.task/
+Taskfile.yml
+result
+result-*
+.envrc.private
+.DS_Store
+sync/target/
+docs/node_modules/
+docs/dist/

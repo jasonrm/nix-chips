@@ -13,13 +13,21 @@ in
     options = with types; {
       dir = {
         project = mkOption {
-          type = str;
+          type = nullOr str;
           default = "/dev/null";
         };
 
         data = mkOption {
           type = str;
-          default = cfg.project + "/.chips";
+          default =
+            if cfg.project != null
+            then cfg.project + "/.chips"
+            else ".chips";
+        };
+
+        log = mkOption {
+          type = str;
+          default = "${cfg.data}/logs";
         };
 
         ensureExists = mkOption {
@@ -27,9 +35,26 @@ in
           default = [];
         };
       };
+
+      workspace = {
+        root = mkOption {
+          type = nullOr str;
+          default = cfg.project;
+        };
+
+        repositories = mkOption {
+          type = attrsOf str;
+          default = {};
+        };
+
+        allowJjWorkspaces = mkOption {
+          type = bool;
+          default = false;
+        };
+      };
     };
 
-    config = mkIf (cfg.project != "/dev/null") {
+    config = mkIf (cfg.project != null && cfg.project != "/dev/null") {
       devShell.environment = [
         "NIX_CHIPS_DIR_PROJECT=${cfg.project}"
         "NIX_CHIPS_DIR_DATA=${cfg.data}"

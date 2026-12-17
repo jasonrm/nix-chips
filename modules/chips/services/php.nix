@@ -210,6 +210,12 @@ in {
         description = mdDoc "Global PHP environment variables.";
       };
 
+      sharedEnv = mkOption {
+        type = attrsOf str;
+        default = {};
+        description = "Environment variables shared across both php-fpm pools and CLI PHP wrappers.";
+      };
+
       instances = mkOption {
         type = attrsOf (submodule moduleOptions);
         default = {};

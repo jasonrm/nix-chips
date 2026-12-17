@@ -16,8 +16,8 @@
     redis = 6379;
     memcached = 11211;
 
-    mailhogSmtp = 2004;
-    mailhogHttp = 2005;
+    mailpitSmtp = 1025;
+    mailpitHttp = 8025;
 
     http = 80;
     https = 443;
@@ -53,7 +53,23 @@
     };
 in {
   options = {
-    ports = mapAttrs mkPortOption defaults;
+    ports =
+      mapAttrs mkPortOption defaults
+      // {
+        allocations = mkOption {
+          type = types.attrsOf (types.submodule {
+            options = {
+              port = mkOption {type = types.port;};
+              host = mkOption {
+                type = types.str;
+                default = config.project.address;
+              };
+              owner = mkOption {type = types.str;};
+            };
+          });
+          default = {};
+        };
+      };
   };
 
   config = {

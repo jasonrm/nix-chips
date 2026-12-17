@@ -50,26 +50,5 @@ in {
     devShell = {
       contents = [nginx-debug];
     };
-    services.promtail.scrapeConfigs = [
-      {
-        job_name = "nginx";
-        static_configs = [
-          {
-            labels = {
-              service = "nginx";
-              job = "access";
-              "__path__" = "${cfg.logDir}/access.log";
-            };
-          }
-          {
-            labels = {
-              service = "nginx";
-              job = "error";
-              "__path__" = "${cfg.logDir}/error.log";
-            };
-          }
-        ];
-      }
-    ];
   };
 }
