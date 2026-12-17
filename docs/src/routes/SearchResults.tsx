@@ -5,10 +5,16 @@ import { useSearch } from "../hooks/useSearch";
 export function SearchResults() {
   const [searchParams] = useSearchParams();
   const query = searchParams.get("q") || "";
-  const { results, ready } = useSearch(query);
+  const { results, ready, error } = useSearch(query);
 
   if (!query) {
     return <p className="text-app-text-muted">Enter a search query.</p>;
+  }
+
+  if (error) {
+    return (
+      <p className="text-app-error">Error loading search index: {error}</p>
+    );
   }
 
   if (!ready) {

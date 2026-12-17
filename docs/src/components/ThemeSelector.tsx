@@ -1,4 +1,4 @@
-import { useTheme, type Theme } from "../hooks/useTheme";
+import { type Theme, useTheme } from "../hooks/useTheme";
 
 const options: { value: Theme; label: string; icon: string }[] = [
   { value: "system", label: "System", icon: "◐" },
@@ -10,11 +10,8 @@ export function ThemeSelector() {
   const { theme, setTheme } = useTheme();
 
   return (
-    <div
-      className="flex overflow-hidden rounded border border-app-border text-xs shrink-0"
-      role="group"
-      aria-label="Theme selector"
-    >
+    <fieldset className="flex overflow-hidden rounded border border-app-border text-xs shrink-0 m-0 p-0">
+      <legend className="sr-only">Theme selector</legend>
       {options.map((opt) => {
         const isActive = theme === opt.value;
         return (
@@ -25,7 +22,7 @@ export function ThemeSelector() {
             className={[
               "px-2 py-1 flex items-center justify-center transition-colors",
               isActive
-                ? "bg-app-accent text-[#ffffff]"
+                ? "bg-app-accent text-app-accent-fg"
                 : "text-app-text-muted hover:bg-app-bg-alt hover:text-app-text",
             ].join(" ")}
             title={`${opt.label} theme`}
@@ -36,6 +33,6 @@ export function ThemeSelector() {
           </button>
         );
       })}
-    </div>
+    </fieldset>
   );
 }

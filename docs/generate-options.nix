@@ -5,10 +5,19 @@
 }: let
   inherit (lib.filesystem) listFilesRecursive;
 
-  onlyNix = baseName: (lib.hasSuffix ".nix" baseName);
+  repoRoot = toString ../.;
+  nixpkgsRoot = toString pkgs.path;
+
+  isVisibleNix = path: let
+    rel = lib.removePrefix (repoRoot + "/") (toString path);
+    parts = lib.splitString "/" rel;
+  in
+    lib.hasSuffix ".nix" (builtins.baseNameOf path)
+    && !(builtins.any (part: lib.hasPrefix "_" part) parts);
+
   nixFilesIn = directory:
     if builtins.pathExists directory
-    then builtins.filter onlyNix (listFilesRecursive directory)
+    then builtins.filter isVisibleNix (listFilesRecursive directory)
     else [];
 
   nixChipModules = nixFilesIn ../modules/chips;
@@ -24,13 +33,15 @@
     ++ nixDarwinModules
     ++ homeManagerModules;
 
-  repoRoot = toString ../.;
-
   compatLib = lib // {mdDoc = lib.id;};
 
   evaluated = lib.evalModules {
     modules =
-      nixChipModules
+      [
+        (pkgs.path + "/lib/modules/generic/assertions.nix")
+        (pkgs.path + "/lib/modules/generic/meta-maintainers.nix")
+      ]
+      ++ nixChipModules
       ++ nixosShimModules
       ++ sharedChipModules
       ++ [
@@ -38,6 +49,16 @@
       ];
     specialArgs = {
       inherit pkgs;
+      targetPkgs = pkgs;
+      deploy = {
+        env = "default";
+        namespace = "default";
+        baseDomain = "preview.example.com";
+        src = null;
+        targetSystem = "x86_64-linux";
+        rev = "";
+      };
+      inputs = {};
       lib = compatLib;
       system = pkgs.stdenv.hostPlatform.system;
       chips = self;
@@ -46,51 +67,136 @@
   };
 
   transformDecl = decl: let
-    declStr = toString decl;
+    declStr = builtins.unsafeDiscardStringContext (toString decl);
   in
-    if lib.hasPrefix repoRoot declStr
+    if lib.hasPrefix (repoRoot + "/") declStr
     then lib.removePrefix (repoRoot + "/") declStr
+    else if lib.hasPrefix (nixpkgsRoot + "/") declStr
+    then "nixpkgs/" + lib.removePrefix (nixpkgsRoot + "/") declStr
     else declStr;
 
-  # Do not read service option defaults here. Some service defaults depend on
-  # config values that are intentionally absent from this documentation eval.
-  safeGetDefault = name: opt:
-    if lib.hasPrefix "services." name
-    then {ok = false;}
+  serializeNixValue = rawVal: let
+    tried = builtins.tryEval (
+      if builtins.isFunction rawVal
+      then {
+        ok = true;
+        special = true;
+        value = {
+          _type = "special";
+          kind = "function";
+        };
+      }
+      else if lib.isDerivation rawVal
+      then {
+        ok = true;
+        special = true;
+        value = {
+          _type = "special";
+          kind = "derivation";
+          name = rawVal.name or (builtins.baseNameOf (builtins.unsafeDiscardStringContext (toString rawVal)));
+        };
+      }
+      else let
+        j = builtins.tryEval (builtins.toJSON rawVal);
+      in
+        if j.success
+        then {
+          ok = true;
+          special = false;
+          value = builtins.fromJSON (builtins.unsafeDiscardStringContext j.value);
+        }
+        else {
+          ok = true;
+          special = true;
+          value = {
+            _type = "special";
+            kind = "complex";
+          };
+        }
+    );
+  in
+    if tried.success
+    then tried.value
+    else {
+      ok = true;
+      special = true;
+      value = {
+        _type = "special";
+        kind = "error";
+      };
+    };
+
+  safeGetDefaultText = fullName: opt: let
+    tried = builtins.tryEval (
+      # Wave 0 modules/chips/services/tomcat.nix:281 references an undefined `literalExpression`
+      if fullName == "services.tomcat.webapps"
+      then {ok = false;}
+      else if opt ? defaultText
+      then serializeNixValue opt.defaultText
+      else {ok = false;}
+    );
+  in
+    if tried.success
+    then tried.value
+    else {ok = false;};
+
+  safeGetDefault = fullName: opt: let
+    dt = safeGetDefaultText fullName opt;
+    hasLiteralDefaultText =
+      dt.ok
+      && builtins.isAttrs dt.value
+      && ((dt.value._type or null) == "literalExpression" || (dt.value._type or null) == "literalMD");
+    # These instance submodules index outer config maps by placeholder `name` ("‹name›")
+    # during getSubOptions, causing non-catchable missing-attribute errors in Nix.
+    skipUnsafeDefault =
+      hasLiteralDefaultText
+      || lib.hasPrefix "services.php.instances." fullName
+      || lib.hasPrefix "services.vite.instances." fullName
+      || lib.hasPrefix "services.sql-tap.instances." fullName;
+  in
+    if skipUnsafeDefault
+    then
+      if dt.ok
+      then {
+        ok = true;
+        inherit (dt) value;
+      }
+      else {ok = false;}
     else let
       tried = builtins.tryEval (
         if !(opt ? default)
         then {ok = false;}
-        else let
-          v = builtins.tryEval opt.default;
-        in
-          if !v.success
-          then {
-            ok = true;
-            value = "«error»";
-          }
-          else if builtins.isFunction v.value
-          then {
-            ok = true;
-            value = "«function»";
-          }
-          else let
-            j = builtins.tryEval (builtins.toJSON v.value);
-          in
-            if j.success
-            then {
-              ok = true;
-              value = v.value;
-            }
-            else {
-              ok = true;
-              value = "«complex»";
-            }
+        else serializeNixValue opt.default
       );
     in
       if tried.success
       then tried.value
-      else {ok = false;};
+      else {
+        ok = true;
+        value = {
+          _type = "special";
+          kind = "error";
+        };
+      };
+
+  safeGetExample = opt: let
+    tried = builtins.tryEval (
+      if !(opt ? example)
+      then {ok = false;}
+      else let
+        s = serializeNixValue opt.example;
+      in
+        if s.ok && !(s.special or false)
+        then {
+          ok = true;
+          inherit (s) value;
+        }
+        else {ok = false;}
+    );
+  in
+    if tried.success
+    then tried.value
+    else {ok = false;};
 
   safeGetType = opt: let
     tried = builtins.tryEval (opt.type.description or "unknown");
@@ -139,87 +245,118 @@
     || lib.hasPrefix "modules/home-manager/" d
     || d == "lib/flakeOptions.nix";
 
-  # Walk options tree (limited depth, limited scope)
-  walkOptions = depth: prefix: tree:
-    if depth > 6
-    then {}
-    else let
-      namesTried = builtins.tryEval (builtins.attrNames tree);
-      names =
-        if namesTried.success
-        then namesTried.value
-        else [];
-    in
-      builtins.foldl' (
-        acc: name: let
-          valTried = builtins.tryEval tree.${name};
+  # Walk options tree with ancestor cycle detection (no arbitrary depth cap)
+  walkOptions = visited: prefix: tree: let
+    namesTried = builtins.tryEval (builtins.attrNames tree);
+    names =
+      if namesTried.success
+      then namesTried.value
+      else [];
+  in
+    builtins.foldl' (
+      acc: name: let
+        valTried = builtins.tryEval tree.${name};
+      in
+        if !valTried.success
+        then acc
+        else let
+          val = valTried.value;
+          fullName =
+            if prefix == ""
+            then name
+            else "${prefix}.${name}";
+          isOptTried = builtins.tryEval (val ? _type && val._type == "option");
+          isOpt = isOptTried.success && isOptTried.value;
         in
-          if !valTried.success
-          then acc
-          else let
-            val = valTried.value;
-            fullName =
-              if prefix == ""
-              then name
-              else "${prefix}.${name}";
-            isOptTried = builtins.tryEval (val ? _type && val._type == "option");
-            isOpt = isOptTried.success && isOptTried.value;
-          in
-            if isOpt
-            then let
-              decls = safeGetDecls val;
-              hasChips = builtins.any isChipsDecl decls;
-              subOptionsTried = builtins.tryEval (
-                if val ? type && val.type ? getSubOptions
-                then val.type.getSubOptions (safeGetLoc fullName val)
-                else {}
-              );
-              subOptions =
-                if subOptionsTried.success
-                then let
-                  subTried = builtins.tryEval (walkOptions (depth + 1) fullName subOptionsTried.value);
-                in
-                  if subTried.success
-                  then subTried.value
-                  else {}
+          if isOpt
+          then let
+            decls = safeGetDecls val;
+            hasChips = builtins.any isChipsDecl decls;
+            typeDesc = safeGetType val;
+            subOptionsTried = builtins.tryEval (
+              if val ? type && val.type ? getSubOptions
+              then val.type.getSubOptions (safeGetLoc fullName val)
+              else {}
+            );
+            subTree =
+              if subOptionsTried.success && builtins.isAttrs subOptionsTried.value
+              then subOptionsTried.value
+              else {};
+            subNamesTried = builtins.tryEval (builtins.attrNames subTree);
+            subNames =
+              if subNamesTried.success
+              then subNamesTried.value
+              else [];
+            sig = {
+              kind = "opt";
+              inherit decls typeDesc subNames;
+            };
+            subOptions =
+              if subNames == [] || builtins.elem sig visited
+              then {}
+              else let
+                subTried = builtins.tryEval (walkOptions (visited ++ [sig]) fullName subTree);
+              in
+                if subTried.success
+                then subTried.value
                 else {};
-              currentOption =
-                if hasChips
-                then let
-                  def = safeGetDefault fullName val;
-                in {
-                  ${fullName} =
-                    {
-                      declarations = decls;
-                      type = safeGetType val;
-                      description = safeGetDesc val;
-                      readOnly = safeGetReadOnly val;
-                    }
-                    // lib.optionalAttrs def.ok {
-                      default = def.value;
-                    };
-                }
-                else {};
-            in
-              acc // currentOption // subOptions
-            else let
-              isAttrsTried = builtins.tryEval (builtins.isAttrs val && !(val ? _type));
-            in
-              if isAttrsTried.success && isAttrsTried.value
+            currentOption =
+              if hasChips
               then let
-                subTried = builtins.tryEval (walkOptions (depth + 1) fullName val);
+                def = safeGetDefault fullName val;
+                dt = safeGetDefaultText fullName val;
+                ex = safeGetExample val;
+              in {
+                ${fullName} =
+                  {
+                    declarations = decls;
+                    type = typeDesc;
+                    description = safeGetDesc val;
+                    readOnly = safeGetReadOnly val;
+                  }
+                  // lib.optionalAttrs def.ok {
+                    default = def.value;
+                  }
+                  // lib.optionalAttrs dt.ok {
+                    defaultText = dt.value;
+                  }
+                  // lib.optionalAttrs ex.ok {
+                    example = ex.value;
+                  };
+              }
+              else {};
+          in
+            acc // currentOption // subOptions
+          else let
+            isAttrsTried = builtins.tryEval (builtins.isAttrs val && !(val ? _type) && !(lib.isDerivation val));
+          in
+            if isAttrsTried.success && isAttrsTried.value
+            then let
+              attrNamesTried = builtins.tryEval (builtins.attrNames val);
+              attrNames =
+                if attrNamesTried.success
+                then attrNamesTried.value
+                else [];
+              sig = {
+                kind = "attr";
+                inherit name attrNames;
+              };
+            in
+              if attrNames == [] || builtins.elem sig visited
+              then acc
+              else let
+                subTried = builtins.tryEval (walkOptions (visited ++ [sig]) fullName val);
               in
                 if subTried.success
                 then acc // subTried.value
                 else acc
-              else acc
-      ) {}
-      names;
+            else acc
+    ) {}
+    names;
 
   # Only walk trees with chips-declared options
   relevantOpts = lib.filterAttrs (n: _:
     builtins.elem n [
-      "arcanum"
       "devShell"
       "dir"
       "dockerImages"
@@ -227,11 +364,14 @@
       "ports"
       "programs"
       "project"
+      "secrets"
       "services"
+      "toolchains"
+      "workspace"
     ])
   evaluated.options;
 
-  allOptions = walkOptions 0 "" relevantOpts;
+  allOptions = walkOptions [] "" relevantOpts;
 
   # Filter out internal options
   documentableOptions =
@@ -249,26 +389,88 @@
 
   mkFlakeOptions =
     lib.mapAttrs (
-      name: info: let
-        default =
-          if !(info ? default)
-          then null
-          else if builtins.isString info.default
-          then info.default
-          else builtins.toJSON info.default;
-      in
-        removeAttrs info ["default"]
+      _: info:
+        info
         // {
           hasDefault = info ? default;
         }
-        // lib.optionalAttrs (info ? default) {
-          inherit default;
+    )
+    (walkOptions [] "" (removeAttrs mkFlakeEvaluated.options ["_module"]));
+
+  traefikLib = import ../lib/traefik.nix {inherit lib;};
+  traefikDocs = {
+    withDomains = {
+      name = "lib.traefik.withDomains";
+      type = "list of string -> list of string -> list of string";
+      description = "Generate a list of Traefik v3 `HostRegexp` matcher strings for every combination of subdomain prefixes and domains.";
+      example = ''chips.lib.traefik.withDomains [ "api" "app" ] [ "bitnix.dev" ]'';
+      snippet = ''chips.lib.traefik.withDomains [ "api" "app" ] [ "bitnix.dev" ]'';
+      readOnly = true;
+      declarations = ["lib/traefik.nix"];
+    };
+    hostRegexp = {
+      name = "lib.traefik.hostRegexp";
+      type = "list of string -> list of string -> string";
+      description = "Join `lib.traefik.withDomains prefixes domains` with `||` into a single Traefik router rule expression.";
+      example = ''chips.lib.traefik.hostRegexp [ "api" "app" ] [ "bitnix.dev" ]'';
+      snippet = ''chips.lib.traefik.hostRegexp [ "api" "app" ] [ "bitnix.dev" ]'';
+      readOnly = true;
+      declarations = ["lib/traefik.nix"];
+    };
+  };
+  libTraefikEntries =
+    map (
+      fnName:
+        traefikDocs.${
+          fnName
+        }
+        or {
+          name = "lib.traefik.${fnName}";
+          type = "function";
+          description = "Helper exported on `chips.lib.traefik`.";
+          readOnly = true;
+          declarations = ["lib/traefik.nix"];
         }
     )
-    (walkOptions 0 "" (removeAttrs mkFlakeEvaluated.options ["_module"]));
+    (builtins.attrNames traefikLib);
+
+  appFiles = nixFilesIn ../apps;
+  appDocs = {
+    deploy = {
+      type = "flake app";
+      description = "Deploy Nix-built Nomad jobs and sync encrypted secrets via the chips-deploy CLI.";
+      example = "nix run github:jasonrm/nix-chips#deploy -- --env preview";
+      snippet = "nix run github:jasonrm/nix-chips#deploy -- --help";
+    };
+    init-dev-shell = {
+      type = "flake app";
+      description = "Scaffold a developer-specific devShell file under nix/devShells/<github-username>/default.nix.";
+      example = "nix run github:jasonrm/nix-chips#init-dev-shell -- <github-username>";
+      snippet = "nix run github:jasonrm/nix-chips#init-dev-shell -- <github-username>";
+    };
+  };
+  appEntries =
+    map (
+      appPath: let
+        rel = transformDecl appPath;
+        appName = lib.removeSuffix ".nix" (builtins.baseNameOf appPath);
+        meta = appDocs.${appName} or {};
+      in {
+        name = "apps.${appName}";
+        type = meta.type or "flake app";
+        description = meta.description or "Flake app defined in ${rel}.";
+        example = meta.example or "nix run github:jasonrm/nix-chips#${appName}";
+        snippet = meta.snippet or "nix run github:jasonrm/nix-chips#${appName}";
+        readOnly = true;
+        declarations = [rel];
+      }
+    )
+    appFiles;
 
   optionsJsonFile = pkgs.writeText "options.json" (builtins.toJSON documentableOptions);
   mkFlakeOptionsJsonFile = pkgs.writeText "mk-flake-options.json" (builtins.toJSON mkFlakeOptions);
+  libTraefikJsonFile = pkgs.writeText "lib-traefik.json" (builtins.toJSON libTraefikEntries);
+  appsJsonFile = pkgs.writeText "apps.json" (builtins.toJSON appEntries);
   moduleInventoryJsonFile =
     pkgs.writeText "module-inventory.json"
     (builtins.toJSON (
@@ -288,14 +490,17 @@ in
   pkgs.runCommand "docs-data" {
     nativeBuildInputs = [pkgs.bun];
   } ''
-    mkdir -p $out
+    mkdir -p $out/lib
 
     cp ${optionsJsonFile} $out/options.json
     cp ${moduleInventoryJsonFile} $out/module-inventory.json
 
-    mkdir -p $out/lib
-    cp ${mkFlakeOptionsJsonFile} $out/lib/mkFlake.json
-
     cd $out
-    ${pkgs.bun}/bin/bun run ${splitScript} $out/options.json $out $out/module-inventory.json
+    ${pkgs.bun}/bin/bun run ${splitScript} \
+      $out/options.json \
+      $out \
+      $out/module-inventory.json \
+      ${mkFlakeOptionsJsonFile} \
+      ${libTraefikJsonFile} \
+      ${appsJsonFile}
   ''

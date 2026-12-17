@@ -1,19 +1,28 @@
 import { Link, useLocation } from "react-router";
 import { useModuleIndex } from "../hooks/useModuleIndex";
 
-export function Sidebar() {
-  const { index, categories, loading } = useModuleIndex();
+interface SidebarProps {
+  id?: string;
+  className?: string;
+  onNavigate?: () => void;
+}
+
+export function Sidebar({ id, className = "", onNavigate }: SidebarProps) {
+  const { index, categories, error, loading } = useModuleIndex();
   const location = useLocation();
 
   if (loading) {
     return (
-      <nav className="w-64 shrink-0 border-r border-app-border bg-app-bg-alt p-4 overflow-y-auto">
+      <nav
+        id={id}
+        aria-label="Module navigation"
+        className={`w-64 shrink-0 border-r border-app-border bg-app-bg-alt p-4 overflow-y-auto ${className}`}
+      >
         <p className="text-sm text-app-text-muted">Loading...</p>
       </nav>
     );
   }
 
-  // Group modules by category
   const grouped = new Map<string, { name: string; path: string }[]>();
   for (const cat of categories) {
     grouped.set(cat, []);
@@ -28,16 +37,31 @@ export function Sidebar() {
   }
 
   return (
-    <nav className="w-64 shrink-0 border-r border-app-border bg-app-bg-alt overflow-y-auto">
+    <nav
+      id={id}
+      aria-label="Module navigation"
+      className={`w-64 shrink-0 border-r border-app-border bg-app-bg-alt overflow-y-auto ${className}`}
+    >
       <div className="p-4">
-        <Link to="/" className="block text-lg font-bold text-app-text mb-4">
+        <Link
+          to="/"
+          onClick={onNavigate}
+          className="block text-lg font-bold text-app-text mb-4 hover:text-app-accent"
+        >
           nix-chips
         </Link>
+
+        {error && (
+          <p className="text-xs text-app-error mb-3">
+            Failed to load modules: {error}
+          </p>
+        )}
 
         {[...grouped.entries()].map(([category, modules]) => (
           <div key={category} className="mb-4">
             <Link
               to={`/${category}`}
+              onClick={onNavigate}
               className="block text-xs font-semibold uppercase tracking-wider text-app-text-muted mb-1 hover:text-app-text"
             >
               {category}
@@ -47,10 +71,11 @@ export function Sidebar() {
                 <li key={mod.path}>
                   <Link
                     to={mod.path}
-                    className={`block px-2 py-1 text-sm rounded ${
+                    onClick={onNavigate}
+                    className={`block px-2 py-1 text-sm rounded transition-colors ${
                       location.pathname === mod.path
                         ? "bg-app-accent-bg text-app-accent-text font-medium"
-                        : "text-app-text hover:bg-app-bg-alt"
+                        : "text-app-text hover:bg-app-bg hover:text-app-accent"
                     }`}
                   >
                     {mod.name}
@@ -60,26 +85,6 @@ export function Sidebar() {
             </ul>
           </div>
         ))}
-
-        <div className="mb-4">
-          <span className="block text-xs font-semibold uppercase tracking-wider text-app-text-muted mb-1">
-            lib
-          </span>
-          <ul>
-            <li>
-              <Link
-                to="/lib/mkFlake"
-                className={`block px-2 py-1 text-sm rounded ${
-                  location.pathname === "/lib/mkFlake"
-                    ? "bg-app-accent-bg text-app-accent-text font-medium"
-                    : "text-app-text hover:bg-app-bg-alt"
-                }`}
-              >
-                mkFlake
-              </Link>
-            </li>
-          </ul>
-        </div>
       </div>
     </nav>
   );

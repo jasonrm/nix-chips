@@ -2,7 +2,7 @@ import { Link } from "react-router";
 import { useModuleIndex } from "../hooks/useModuleIndex";
 
 export function Home() {
-  const { index, categories, loading } = useModuleIndex();
+  const { index, categories, error, loading } = useModuleIndex();
 
   return (
     <div>
@@ -12,7 +12,9 @@ export function Home() {
         services, and system configurations.
       </p>
 
-      {loading ? (
+      {error ? (
+        <p className="text-app-error">Error loading module index: {error}</p>
+      ) : loading ? (
         <p className="text-app-text-muted">Loading module index...</p>
       ) : (
         <div className="space-y-6">
@@ -25,7 +27,7 @@ export function Home() {
                     {cat}
                   </Link>
                 </h2>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {modules.map((mod) => (
                     <Link
                       key={mod.modulePath}
@@ -44,19 +46,6 @@ export function Home() {
               </section>
             );
           })}
-
-          <section>
-            <h2 className="text-lg font-semibold text-app-text mb-2">lib</h2>
-            <Link
-              to="/lib/mkFlake"
-              className="block border border-app-border rounded-lg p-3 hover:border-app-accent hover:bg-app-accent-bg transition-colors w-fit"
-            >
-              <span className="font-medium text-app-text">lib.mkFlake</span>
-              <span className="text-xs text-app-text-muted ml-2">
-                Flake entry point
-              </span>
-            </Link>
-          </section>
         </div>
       )}
     </div>

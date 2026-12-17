@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 export type Theme = "system" | "light" | "dark";
 
@@ -18,13 +18,13 @@ export function useTheme() {
 
   const [resolvedTheme, setResolvedTheme] = useState<"light" | "dark">("light");
 
-  const applyTheme = (t: Theme) => {
+  const applyTheme = useCallback((t: Theme) => {
     const root = document.documentElement;
     const isDark =
       t === "dark" || (t === "system" && getSystemTheme() === "dark");
     root.classList.toggle("dark", isDark);
     setResolvedTheme(isDark ? "dark" : "light");
-  };
+  }, []);
 
   const setTheme = (newTheme: Theme) => {
     setThemeState(newTheme);
@@ -43,7 +43,7 @@ export function useTheme() {
     };
     media.addEventListener("change", handler);
     return () => media.removeEventListener("change", handler);
-  }, [theme]);
+  }, [theme, applyTheme]);
 
   return { theme, setTheme, resolvedTheme };
 }

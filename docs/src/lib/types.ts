@@ -2,8 +2,11 @@ export interface ModuleOption {
   name: string;
   type: string;
   default?: string;
+  defaultText?: string;
   description: string;
   example?: string;
+  snippet?: string;
+  required?: boolean;
   readOnly: boolean;
   declarations: string[];
 }
@@ -22,12 +25,3 @@ export interface IndexEntry {
   optionCount: number;
   options: { name: string; type: string; description: string }[];
 }
-
-export interface MkFlakeOption {
-  hasDefault: boolean;
-  description: string;
-  type: string;
-  default?: string;
-}
-
-export type MkFlakeOptions = Record<string, MkFlakeOption>;

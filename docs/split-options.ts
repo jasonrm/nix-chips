@@ -1,32 +1,66 @@
 #!/usr/bin/env bun
 
-import { mkdirSync, writeFileSync, readFileSync, existsSync } from "fs";
-import { dirname, join } from "path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
-const [optionsJsonPath, outputDir, moduleInventoryPath] = Bun.argv.slice(2);
+const [
+  optionsJsonPath,
+  outputDir,
+  moduleInventoryPath,
+  mkFlakeOptionsPath,
+  libTraefikPath,
+  appsPath,
+] = process.argv.slice(2);
 
 if (!optionsJsonPath || !outputDir) {
-  console.error("Usage: split-options.ts <options.json> <output-dir> [module-inventory.json]");
+  console.error(
+    "Usage: split-options.ts <options.json> <output-dir> [module-inventory.json] [mk-flake-options.json] [lib-traefik.json] [apps.json]",
+  );
   process.exit(1);
 }
 
-// Types
+interface NixSpecial {
+  _type: "special";
+  kind: "function" | "derivation" | "complex" | "error";
+  name?: string;
+}
+
+interface NixLiteral {
+  _type: "literalExpression" | "literalMD";
+  text?: string;
+}
+
 interface NixOption {
   declarations: string[];
   description?: string;
   type?: string;
-  default?: { text?: string; _type?: string } | string | number | boolean;
-  example?: { text?: string; _type?: string } | string | number | boolean;
+  default?: NixSpecial | NixLiteral | unknown;
+  defaultText?: NixSpecial | NixLiteral | unknown;
+  example?: NixSpecial | NixLiteral | unknown;
   readOnly?: boolean;
+  hasDefault?: boolean;
   loc?: string[];
+}
+
+interface SpecialEntry {
+  name: string;
+  type: string;
+  description: string;
+  example?: string;
+  snippet?: string;
+  readOnly?: boolean;
+  declarations: string[];
 }
 
 interface ModuleOption {
   name: string;
   type: string;
   default?: string;
+  defaultText?: string;
   description: string;
   example?: string;
+  snippet?: string;
+  required?: boolean;
   readOnly: boolean;
   declarations: string[];
 }
@@ -46,14 +80,17 @@ interface IndexEntry {
   options: { name: string; type: string; description: string }[];
 }
 
-// Parse input
-const rawOptions: Record<string, NixOption> = JSON.parse(readFileSync(optionsJsonPath, "utf-8"));
-const moduleInventory: string[] = moduleInventoryPath ? JSON.parse(readFileSync(moduleInventoryPath, "utf-8")) : [];
+const rawOptions: Record<string, NixOption> = JSON.parse(
+  readFileSync(optionsJsonPath, "utf-8"),
+);
+const moduleInventory: string[] = moduleInventoryPath
+  ? JSON.parse(readFileSync(moduleInventoryPath, "utf-8"))
+  : [];
 
-// Map from declaration file path to module path
 function declarationToModulePath(decl: string): string | null {
-  // Match patterns like modules/chips/services/mysql.nix → chips/services/mysql
-  const match = decl.match(/^modules\/(chips|shared|nixos|nix-darwin|home-manager)\/(.+)\.nix$/);
+  const match = decl.match(
+    /^modules\/(chips|shared|nixos|nix-darwin|home-manager)\/(.+)\.nix$/,
+  );
   if (match) {
     return `${match[1]}/${match[2]}`;
   }
@@ -63,25 +100,136 @@ function declarationToModulePath(decl: string): string | null {
 function extractCategory(modulePath: string): string {
   const parts = modulePath.split("/");
   if (parts[0] === "chips" && parts.length >= 2) {
-    return `chips/${parts[1]}`; // e.g., chips/services, chips/config
+    return `chips/${parts[1]}`;
   }
-  return parts[0]; // e.g., shared, nixos, home-manager
+  return parts[0];
 }
 
 function extractModuleName(modulePath: string): string {
   const parts = modulePath.split("/");
-  return parts[parts.length - 1];
+  return parts[parts.length - 1] ?? modulePath;
 }
 
-function formatDefault(val: unknown): string | undefined {
-  if (val === undefined || val === null) return undefined;
-  if (typeof val === "object" && val !== null && "_type" in val) {
-    const typed = val as { _type: string; text?: string };
-    if (typed._type === "literalExpression" && typed.text) return typed.text;
-    if (typed._type === "literalMD" && typed.text) return typed.text;
+function isSpecial(val: unknown): val is NixSpecial {
+  return (
+    typeof val === "object" &&
+    val !== null &&
+    "_type" in val &&
+    (val as { _type: string })._type === "special"
+  );
+}
+
+function isLiteral(val: unknown): val is NixLiteral {
+  return (
+    typeof val === "object" &&
+    val !== null &&
+    "_type" in val &&
+    ((val as { _type: string })._type === "literalExpression" ||
+      (val as { _type: string })._type === "literalMD")
+  );
+}
+
+const SPECIAL_DISPLAY: Record<NixSpecial["kind"], string> = {
+  function: "«function»",
+  derivation: "«derivation»",
+  complex: "«complex»",
+  error: "«error»",
+};
+
+const SENTINEL_STRINGS = new Set([
+  "«function»",
+  "«derivation»",
+  "«complex»",
+  "«error»",
+  "‹name›",
+  "<value>",
+]);
+
+function escapeNixString(s: string): string {
+  return `"${s
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\$\{/g, "\\${")
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r")
+    .replace(/\t/g, "\\t")}"`;
+}
+
+function formatNixAttrKey(key: string): string {
+  return /^[A-Za-z_][A-Za-z0-9_'-]*$/.test(key) ? key : escapeNixString(key);
+}
+
+function toNixExpression(val: unknown, depth = 0): string | undefined {
+  if (val === undefined) return undefined;
+  if (val === null) return "null";
+  if (typeof val === "boolean" || typeof val === "number") return String(val);
+
+  if (typeof val === "string") {
+    if (SENTINEL_STRINGS.has(val.trim())) return undefined;
+    return escapeNixString(val);
+  }
+
+  if (isSpecial(val)) return undefined;
+
+  if (isLiteral(val)) {
+    if (val._type === "literalExpression" && val.text) {
+      const trimmed = val.text.trim();
+      return SENTINEL_STRINGS.has(trimmed) ? undefined : trimmed;
+    }
+    return undefined;
+  }
+
+  if (Array.isArray(val)) {
+    if (val.length === 0) return "[]";
+    const items: string[] = [];
+    for (const item of val) {
+      const expr = toNixExpression(item, depth + 1);
+      if (expr === undefined) return undefined;
+      items.push(expr);
+    }
+    const joined = `[ ${items.join(" ")} ]`;
+    if (joined.length <= 72 || depth > 0) return joined;
+    return `[\n${items.map((item) => `  ${item}`).join("\n")}\n]`;
+  }
+
+  if (typeof val === "object") {
+    const entries = Object.entries(val as Record<string, unknown>);
+    if (entries.length === 0) return "{}";
+    const rendered: string[] = [];
+    for (const [k, v] of entries) {
+      const expr = toNixExpression(v, depth + 1);
+      if (expr === undefined) return undefined;
+      rendered.push(`${formatNixAttrKey(k)} = ${expr};`);
+    }
+    const inline = `{ ${rendered.join(" ")} }`;
+    if (inline.length <= 72 || depth > 0) return inline;
+    return `{\n${rendered.map((line) => `  ${line}`).join("\n")}\n}`;
+  }
+
+  return undefined;
+}
+
+function formatDisplayValue(val: unknown): string | undefined {
+  if (val === undefined) return undefined;
+  if (val === null) return "null";
+  if (isSpecial(val)) {
+    if (val.kind === "derivation" && val.name) {
+      return `«derivation ${val.name}»`;
+    }
+    return SPECIAL_DISPLAY[val.kind];
+  }
+  if (isLiteral(val)) {
+    if (!val.text) return undefined;
+    return val._type === "literalMD"
+      ? cleanDescription(val.text)
+      : val.text.trim();
   }
   if (typeof val === "boolean" || typeof val === "number") return String(val);
   if (typeof val === "string") return val;
+
+  const nixExpr = toNixExpression(val);
+  if (nixExpr !== undefined) return nixExpr;
+
   try {
     return JSON.stringify(val);
   } catch {
@@ -89,13 +237,116 @@ function formatDefault(val: unknown): string | undefined {
   }
 }
 
-function cleanDescription(desc?: string): string {
+function fallbackNixValueForType(typeStr: string): string {
+  const t = typeStr.toLowerCase();
+  if (t.startsWith("null or ")) return "null";
+  if (t.includes("boolean")) return "true";
+  if (t.includes("port") || t.includes("integer") || t.includes("number")) {
+    return "0";
+  }
+  if (t.startsWith("list of ")) return "[]";
+  if (t.startsWith("attribute set") || t.includes("submodule")) return "{}";
+  if (t === "package") return "pkgs.hello";
+  if (t.includes("one of ")) {
+    const match = typeStr.match(/one of ("[^"]+")/);
+    if (match?.[1]) return match[1];
+  }
+  if (t.includes("path")) return "./.";
+  return '""';
+}
+
+function buildOptionSnippet(
+  name: string,
+  opt: NixOption,
+  typeStr: string,
+): string | undefined {
+  if (opt.readOnly) return undefined;
+
+  const pkgExpr =
+    typeStr === "package" &&
+    typeof opt.defaultText === "string" &&
+    /^pkgs\.[A-Za-z0-9_.-]+$/.test(opt.defaultText.trim())
+      ? opt.defaultText.trim()
+      : undefined;
+
+  const rhs =
+    toNixExpression(opt.example) ??
+    toNixExpression(opt.default) ??
+    (isLiteral(opt.defaultText) && opt.defaultText._type === "literalExpression"
+      ? toNixExpression(opt.defaultText)
+      : undefined) ??
+    pkgExpr ??
+    fallbackNixValueForType(typeStr);
+
+  return `${name} = ${rhs};`;
+}
+
+export function cleanDescription(desc?: string): string {
   if (!desc) return "";
-  // Strip XML/docbook tags and clean up markdown
+
   return desc
-    .replace(/<[^>]+>/g, "")
+    .replace(
+      /<citerefentry>\s*<refentrytitle>(.*?)<\/refentrytitle>\s*<manvolnum>(.*?)<\/manvolnum>\s*<\/citerefentry>/gs,
+      "`$1($2)`",
+    )
+    .replace(
+      /<link\s+xlink:href="([^"]+)"\s*>(.*?)<\/link>/gs,
+      (_m, url: string, text: string) =>
+        text.trim() ? `[${text.trim()}](${url})` : `<${url}>`,
+    )
+    .replace(/<link\s+xlink:href="([^"]+)"\s*\/>/g, "<$1>")
+    .replace(
+      /<ulink\s+url="([^"]+)"\s*>(.*?)<\/ulink>/gs,
+      (_m, url: string, text: string) =>
+        text.trim() ? `[${text.trim()}](${url})` : `<${url}>`,
+    )
+    .replace(/<(programlisting|screen)>(.*?)<\/\1>/gs, "\n```\n$2\n```\n")
+    .replace(
+      /<(literal|option|varname|filename|command|envar|package|function|replaceable)>(.*?)<\/\1>/gs,
+      "`$2`",
+    )
+    .replace(/<emphasis\s+role="(?:strong|bold)">(.*?)<\/emphasis>/gs, "**$1**")
+    .replace(/<emphasis>(.*?)<\/emphasis>/gs, "*$1*")
+    .replace(/<listitem>(.*?)<\/listitem>/gs, (_m, body: string) => {
+      const cleaned = body.replace(/<\/?para>/g, "").trim();
+      return `- ${cleaned}\n`;
+    })
+    .replace(
+      /<\/?(?:itemizedlist|orderedlist|note|warning|tip|important)>/g,
+      "\n",
+    )
+    .replace(/<para>(.*?)<\/para>/gs, "$1\n\n")
+    .replace(/<\/?para>/g, "\n\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+function toModuleOption(name: string, optionData: NixOption): ModuleOption {
+  const typeStr = optionData.type || "unknown";
+  const defaultText = formatDisplayValue(optionData.defaultText);
+  const rawDefault = formatDisplayValue(optionData.default);
+  const isSpecialDefault =
+    optionData.default !== undefined && isSpecial(optionData.default);
+  const resolvedDefault =
+    rawDefault !== undefined && (!isSpecialDefault || defaultText === undefined)
+      ? rawDefault
+      : defaultText;
+
+  return {
+    name,
+    type: typeStr,
+    default: resolvedDefault,
+    defaultText:
+      defaultText !== undefined && defaultText !== resolvedDefault
+        ? defaultText
+        : undefined,
+    description: cleanDescription(optionData.description),
+    example: formatDisplayValue(optionData.example),
+    snippet: buildOptionSnippet(name, optionData, typeStr),
+    required: optionData.hasDefault === false ? true : undefined,
+    readOnly: optionData.readOnly || false,
+    declarations: optionData.declarations || [],
+  };
 }
 
 // Group options by declaring module
@@ -106,7 +357,6 @@ for (const modulePath of [...new Set(moduleInventory)].sort()) {
 }
 
 for (const [optionName, optionData] of Object.entries(rawOptions)) {
-  // Find which module declared this option by looking at declarations
   let targetModule: string | null = null;
 
   for (const decl of optionData.declarations) {
@@ -117,58 +367,40 @@ for (const [optionName, optionData] of Object.entries(rawOptions)) {
     }
   }
 
-  // Skip options from nixos-shims or unknown sources
   if (!targetModule) continue;
 
-  const option: ModuleOption = {
-    name: optionName,
-    type: optionData.type || "unknown",
-    default: formatDefault(optionData.default),
-    description: cleanDescription(optionData.description),
-    example: formatDefault(optionData.example),
-    readOnly: optionData.readOnly || false,
-    declarations: optionData.declarations,
-  };
-
-  if (!moduleMap.has(targetModule)) moduleMap.set(targetModule, []);
-  moduleMap.get(targetModule)!.push(option);
+  const option = toModuleOption(optionName, optionData);
+  const bucket = moduleMap.get(targetModule);
+  if (bucket) {
+    bucket.push(option);
+  } else {
+    moduleMap.set(targetModule, [option]);
+  }
 }
 
-// Sort options within each module
 for (const options of moduleMap.values()) {
   options.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-// Write per-module JSON and markdown files
 const indexEntries: IndexEntry[] = [];
 
-for (const [modulePath, options] of moduleMap.entries()) {
-  const category = extractCategory(modulePath);
-  const name = extractModuleName(modulePath);
-
-  const moduleData: ModuleData = {
-    modulePath,
-    category,
-    name,
-    options,
-  };
-
-  // Write JSON
-  const jsonPath = join(outputDir, `${modulePath}.json`);
+function writeModuleFiles(
+  mod: ModuleData,
+  options?: { sourceLabel?: string; intro?: string; title?: string },
+) {
+  const jsonPath = join(outputDir, `${mod.modulePath}.json`);
   mkdirSync(dirname(jsonPath), { recursive: true });
-  writeFileSync(jsonPath, JSON.stringify(moduleData, null, 2));
+  writeFileSync(jsonPath, JSON.stringify(mod, null, 2));
 
-  // Write Markdown
-  const mdPath = join(outputDir, `${modulePath}.md`);
-  writeFileSync(mdPath, generateMarkdown(moduleData));
+  const mdPath = join(outputDir, `${mod.modulePath}.md`);
+  writeFileSync(mdPath, generateMarkdown(mod, options));
 
-  // Add to index
   indexEntries.push({
-    modulePath,
-    category,
-    name,
-    optionCount: options.length,
-    options: options.map((o) => ({
+    modulePath: mod.modulePath,
+    category: mod.category,
+    name: mod.name,
+    optionCount: mod.options.length,
+    options: mod.options.map((o) => ({
       name: o.name,
       type: o.type,
       description: o.description.slice(0, 200),
@@ -176,32 +408,144 @@ for (const [modulePath, options] of moduleMap.entries()) {
   });
 }
 
-// Generate lib/mkFlake markdown
-const mkFlakeJsonPath = join(outputDir, "lib/mkFlake.json");
-if (existsSync(mkFlakeJsonPath)) {
-  const mkFlakeOptions = JSON.parse(readFileSync(mkFlakeJsonPath, "utf-8"));
-  const mkFlakeMd = generateMkFlakeMarkdown(mkFlakeOptions);
-  writeFileSync(join(outputDir, "lib/mkFlake.md"), mkFlakeMd);
+for (const [modulePath, options] of moduleMap.entries()) {
+  writeModuleFiles({
+    modulePath,
+    category: extractCategory(modulePath),
+    name: extractModuleName(modulePath),
+    options,
+  });
 }
 
-// Sort index
+// Generate lib/mkFlake
+const resolvedMkFlakePath =
+  mkFlakeOptionsPath ?? join(outputDir, "lib/mkFlake.json");
+if (existsSync(resolvedMkFlakePath)) {
+  const mkFlakeRaw = JSON.parse(readFileSync(resolvedMkFlakePath, "utf-8")) as
+    | ModuleData
+    | Record<string, NixOption>;
+
+  let mkFlakeOptions: ModuleOption[];
+  if ("options" in mkFlakeRaw && Array.isArray(mkFlakeRaw.options)) {
+    mkFlakeOptions = mkFlakeRaw.options;
+  } else {
+    mkFlakeOptions = Object.entries(mkFlakeRaw as Record<string, NixOption>)
+      .map(([name, info]) => toModuleOption(name, info))
+      .sort((a, b) => {
+        const aReq = Boolean(a.required);
+        const bReq = Boolean(b.required);
+        if (aReq !== bReq) return aReq ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+  }
+
+  writeModuleFiles(
+    {
+      modulePath: "lib/mkFlake",
+      category: "lib",
+      name: "mkFlake",
+      options: mkFlakeOptions,
+    },
+    {
+      title: "lib.mkFlake",
+      sourceLabel: "lib/flakeOptions.nix",
+      intro:
+        "The `lib.mkFlake` function is the main entry point for nix-chips. It takes constructor context and typed configuration for your project's flake outputs.",
+    },
+  );
+}
+
+// Generate lib/traefik
+if (libTraefikPath && existsSync(libTraefikPath)) {
+  const entries: SpecialEntry[] = JSON.parse(
+    readFileSync(libTraefikPath, "utf-8"),
+  );
+  const options: ModuleOption[] = entries
+    .map((e) => ({
+      name: e.name,
+      type: e.type,
+      description: cleanDescription(e.description),
+      example: e.example,
+      snippet: e.snippet,
+      readOnly: e.readOnly ?? true,
+      declarations: e.declarations,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  writeModuleFiles(
+    {
+      modulePath: "lib/traefik",
+      category: "lib",
+      name: "traefik",
+      options,
+    },
+    {
+      title: "lib.traefik",
+      sourceLabel: "lib/traefik.nix",
+      intro:
+        "Traefik routing helper functions exported on `chips.lib.traefik`.",
+    },
+  );
+}
+
+// Generate apps
+if (appsPath && existsSync(appsPath)) {
+  const entries: SpecialEntry[] = JSON.parse(readFileSync(appsPath, "utf-8"));
+  const options: ModuleOption[] = entries
+    .map((e) => ({
+      name: e.name,
+      type: e.type,
+      description: cleanDescription(e.description),
+      example: e.example,
+      snippet: e.snippet,
+      readOnly: e.readOnly ?? true,
+      declarations: e.declarations,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  writeModuleFiles(
+    {
+      modulePath: "apps",
+      category: "apps",
+      name: "apps",
+      options,
+    },
+    {
+      title: "apps",
+      sourceLabel: "apps/*.nix",
+      intro:
+        "Runnable flake apps provided by nix-chips via `nix run github:jasonrm/nix-chips#<app>`.",
+    },
+  );
+}
+
 indexEntries.sort((a, b) => a.modulePath.localeCompare(b.modulePath));
 
-// Write index
-writeFileSync(join(outputDir, "_index.json"), JSON.stringify(indexEntries, null, 2));
-
-// Write index markdown
-writeFileSync(join(outputDir, "_index.md"), generateIndexMarkdown(indexEntries));
+writeFileSync(
+  join(outputDir, "_index.json"),
+  JSON.stringify(indexEntries, null, 2),
+);
+writeFileSync(
+  join(outputDir, "_index.md"),
+  generateIndexMarkdown(indexEntries),
+);
 
 console.log(`Generated ${indexEntries.length} module docs`);
 
-// --- Generators ---
-
-function generateMarkdown(mod: ModuleData): string {
+function generateMarkdown(
+  mod: ModuleData,
+  opts?: { sourceLabel?: string; intro?: string; title?: string },
+): string {
   const lines: string[] = [];
-  lines.push(`# ${mod.modulePath}`);
+  lines.push(`# ${opts?.title ?? mod.modulePath}`);
   lines.push("");
-  lines.push(`**Category:** ${mod.category} | **Source:** \`modules/${mod.modulePath}.nix\``);
+  if (opts?.intro) {
+    lines.push(opts.intro);
+    lines.push("");
+  }
+  lines.push(
+    `**Category:** ${mod.category} | **Source:** \`${opts?.sourceLabel ?? `modules/${mod.modulePath}.nix`}\``,
+  );
   lines.push("");
   lines.push("## Options");
   lines.push("");
@@ -210,11 +554,17 @@ function generateMarkdown(mod: ModuleData): string {
     lines.push(`### \`${opt.name}\``);
     lines.push("");
     lines.push(`- **Type:** ${opt.type}`);
+    if (opt.required) {
+      lines.push("- **Required**");
+    }
     if (opt.default !== undefined) {
       lines.push(`- **Default:** \`${opt.default}\``);
     }
-    if (opt.readOnly) {
-      lines.push(`- **Read only**`);
+    if (opt.defaultText !== undefined) {
+      lines.push(`- **Default text:** ${opt.defaultText}`);
+    }
+    if (opt.readOnly && !opt.required) {
+      lines.push("- **Read only**");
     }
     if (opt.description) {
       lines.push(`- **Description:** ${opt.description}`);
@@ -228,42 +578,6 @@ function generateMarkdown(mod: ModuleData): string {
   return lines.join("\n");
 }
 
-function generateMkFlakeMarkdown(
-  params: Record<string, { hasDefault: boolean; description: string; type: string; default?: string }>,
-): string {
-  const lines: string[] = [];
-  lines.push("# lib.mkFlake");
-  lines.push("");
-  lines.push(
-    "The `lib.mkFlake` function is the main entry point for nix-chips. It takes constructor context and typed configuration for your project's flake outputs.",
-  );
-  lines.push("");
-  lines.push("## Options");
-  lines.push("");
-
-  // Sort: required first, then optional
-  const sorted = Object.entries(params).sort(([, a], [, b]) => {
-    if (a.hasDefault === b.hasDefault) return 0;
-    return a.hasDefault ? 1 : -1;
-  });
-
-  for (const [name, info] of sorted) {
-    lines.push(`### \`${name}\``);
-    lines.push("");
-    lines.push(`- **Type:** ${info.type}`);
-    if (info.hasDefault && info.default !== undefined) {
-      lines.push(`- **Default:** \`${info.default}\``);
-    }
-    if (!info.hasDefault) {
-      lines.push(`- **Required**`);
-    }
-    lines.push(`- **Description:** ${info.description}`);
-    lines.push("");
-  }
-
-  return lines.join("\n");
-}
-
 function generateIndexMarkdown(entries: IndexEntry[]): string {
   const lines: string[] = [];
   lines.push("# nix-chips Module Reference");
@@ -271,29 +585,26 @@ function generateIndexMarkdown(entries: IndexEntry[]): string {
   lines.push("Auto-generated documentation for all nix-chips modules.");
   lines.push("");
 
-  // Group by category
   const categories = new Map<string, IndexEntry[]>();
   for (const entry of entries) {
-    if (!categories.has(entry.category)) {
-      categories.set(entry.category, []);
+    const existing = categories.get(entry.category);
+    if (existing) {
+      existing.push(entry);
+    } else {
+      categories.set(entry.category, [entry]);
     }
-    categories.get(entry.category)!.push(entry);
   }
 
   for (const [category, mods] of categories.entries()) {
     lines.push(`## ${category}`);
     lines.push("");
     for (const mod of mods) {
-      lines.push(`- [${mod.name}](${mod.modulePath}.md) (${mod.optionCount} options)`);
+      lines.push(
+        `- [${mod.name}](${mod.modulePath}.md) (${mod.optionCount} options)`,
+      );
     }
     lines.push("");
   }
-
-  lines.push("");
-  lines.push("## lib");
-  lines.push("");
-  lines.push("- [lib.mkFlake](lib/mkFlake.md) - Main flake entry point");
-  lines.push("");
 
   return lines.join("\n");
 }

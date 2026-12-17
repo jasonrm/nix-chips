@@ -1,30 +1,32 @@
 @import "tailwindcss";
 
-/* Theme colors inspired by the provided 32-color palette (Dawnbringer-like) */
+/* Dawnbringer-inspired palette tuned for WCAG AA (>= 4.5:1) contrast in light & dark modes */
 :root {
   --bg: #ffffff;
-  --bg-alt: #e3c896;
-  --text: #3e3546;
-  --text-muted: #625565;
-  --border: #ab947a;
-  --accent: #fb6b1d;
-  --accent-bg: #fca790;
-  --accent-text: #7a3045;
-  --error: #e83b3b;
-  --warning: #fbb954;
+  --bg-alt: #f5ead4;
+  --text: #2f2736;
+  --text-muted: #524656;
+  --border: #9a856d;
+  --accent: #a83c05;
+  --accent-fg: #ffffff;
+  --accent-bg: #fbd5c4;
+  --accent-text: #5f1f32;
+  --error: #b91c1c;
+  --warning: #92400e;
 }
 
 .dark {
-  --bg: #3e3546;
-  --bg-alt: #484a77;
-  --text: #e3c896;
-  --text-muted: #ab947a;
-  --border: #625565;
-  --accent: #fb6b1d;
-  --accent-bg: #6b3e75;
-  --accent-text: #eaaded;
-  --error: #e83b3b;
-  --warning: #fbb954;
+  --bg: #26202b;
+  --bg-alt: #343657;
+  --text: #f3dfb8;
+  --text-muted: #cbb99f;
+  --border: #6c6078;
+  --accent: #ff9a57;
+  --accent-fg: #26202b;
+  --accent-bg: #5a3263;
+  --accent-text: #f4c7f7;
+  --error: #ff8080;
+  --warning: #fbbf58;
 }
 
 @theme {
@@ -34,6 +36,7 @@
   --color-app-text-muted: var(--text-muted);
   --color-app-border: var(--border);
   --color-app-accent: var(--accent);
+  --color-app-accent-fg: var(--accent-fg);
   --color-app-accent-bg: var(--accent-bg);
   --color-app-accent-text: var(--accent-text);
   --color-app-error: var(--error);

@@ -1,5 +1,5 @@
-import { useMemo, useState, useEffect } from "react";
 import Fuse from "fuse.js";
+import { useMemo } from "react";
 import { useModuleIndex } from "./useModuleIndex";
 
 interface SearchItem {
@@ -12,12 +12,10 @@ interface SearchItem {
 }
 
 export function useSearch(query: string) {
-  const { index } = useModuleIndex();
-  const [items, setItems] = useState<SearchItem[]>([]);
+  const { index, loading, error } = useModuleIndex();
 
-  useEffect(() => {
-    if (!index) return;
-
+  const items = useMemo<SearchItem[]>(() => {
+    if (!index) return [];
     const flat: SearchItem[] = [];
     for (const entry of index) {
       for (const opt of entry.options) {
@@ -31,7 +29,7 @@ export function useSearch(query: string) {
         });
       }
     }
-    setItems(flat);
+    return flat;
   }, [index]);
 
   const fuse = useMemo(
@@ -44,9 +42,10 @@ export function useSearch(query: string) {
           { name: "type", weight: 0.5 },
         ],
         threshold: 0.4,
+        ignoreLocation: true,
         includeScore: true,
       }),
-    [items]
+    [items],
   );
 
   const results = useMemo(() => {
@@ -54,5 +53,5 @@ export function useSearch(query: string) {
     return fuse.search(query, { limit: 50 });
   }, [fuse, query]);
 
-  return { results, ready: items.length > 0 };
+  return { results, ready: !loading && Boolean(index), error };
 }
