@@ -1,4 +1,11 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { VariableSpec } from "./types.ts";
@@ -45,12 +52,40 @@ export function parseDotEnv(content: string): Record<string, string> {
   return result;
 }
 
-export type DecryptFileFn = (agePath: string) => Promise<string>;
+export type DecryptFileFn = ((agePath: string) => Promise<string>) & {
+  clear?: () => void;
+};
+
+const activeSecretDirs = new Set<string>();
+let signalHandlersRegistered = false;
+
+function cleanupActiveSecretDirs(): void {
+  for (const dir of activeSecretDirs) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup on signal exit.
+    }
+  }
+  activeSecretDirs.clear();
+}
+
+function ensureSignalCleanup(): void {
+  if (signalHandlersRegistered) return;
+  signalHandlersRegistered = true;
+  const onSignal = (sig: unknown) => {
+    cleanupActiveSecretDirs();
+    const code = sig === "SIGINT" ? 130 : 143;
+    process.exit(code);
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+}
 
 export function createArcanumDecryptor(identity?: string): DecryptFileFn {
   const cache = new Map<string, Promise<string>>();
 
-  return (agePath: string): Promise<string> => {
+  const decrypt: DecryptFileFn = (agePath: string): Promise<string> => {
     const existing = cache.get(agePath);
     if (existing) {
       return existing;
@@ -60,9 +95,16 @@ export function createArcanumDecryptor(identity?: string): DecryptFileFn {
       if (!existsSync(agePath)) {
         throw new Error(`arcanum ciphertext file does not exist: ${agePath}`);
       }
-      const dir = mkdtempSync(join(tmpdir(), "chips-deploy-secret-"));
+      ensureSignalCleanup();
+      const dir = join(
+        tmpdir(),
+        `chips-deploy-secret-${process.pid}-${randomBytes(6).toString("hex")}`,
+      );
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      chmodSync(dir, 0o700);
+      activeSecretDirs.add(dir);
+
       try {
-        chmodSync(dir, 0o700);
         const outPath = join(dir, "plaintext");
         const args = ["arcanum", "decrypt"];
         if (identity) {
@@ -74,7 +116,7 @@ export function createArcanumDecryptor(identity?: string): DecryptFileFn {
           stdout: "pipe",
           stderr: "pipe",
         });
-        const [stdout, stderr, exitCode] = await Promise.all([
+        const [_stdout, stderr, exitCode] = await Promise.all([
           new Response(proc.stdout).text(),
           new Response(proc.stderr).text(),
           proc.exited,
@@ -85,7 +127,7 @@ export function createArcanumDecryptor(identity?: string): DecryptFileFn {
           );
         }
         if (!existsSync(outPath)) {
-          const detail = [stderr.trim(), stdout.trim()].filter(Boolean).join(" | ");
+          const detail = stderr.trim();
           throw new Error(
             `arcanum decrypt produced no output for ${agePath}${detail ? `: ${detail}` : ""}`,
           );
@@ -93,6 +135,7 @@ export function createArcanumDecryptor(identity?: string): DecryptFileFn {
         chmodSync(outPath, 0o600);
         return readFileSync(outPath, "utf8");
       } finally {
+        activeSecretDirs.delete(dir);
         rmSync(dir, { recursive: true, force: true });
       }
     })();
@@ -100,6 +143,12 @@ export function createArcanumDecryptor(identity?: string): DecryptFileFn {
     cache.set(agePath, promise);
     return promise;
   };
+
+  decrypt.clear = () => {
+    cache.clear();
+  };
+
+  return decrypt;
 }
 
 /**
@@ -137,12 +186,13 @@ export async function resolveVariableItems(
 
   for (const [outputKey, binding] of Object.entries(spec.bindings)) {
     const envMap = await loadEnv(binding.source);
-    if (!(binding.key in envMap)) {
+    const val = envMap[binding.key];
+    if (val === undefined || !Object.hasOwn(envMap, binding.key)) {
       throw new Error(
         `Nomad variable "${spec.path}": key "${binding.key}" (for "${outputKey}") not found in ${binding.source}.`,
       );
     }
-    items[outputKey] = envMap[binding.key]!;
+    items[outputKey] = val;
   }
 
   for (const [k, v] of Object.entries(spec.staticItems)) {
@@ -150,4 +200,20 @@ export async function resolveVariableItems(
   }
 
   return items;
+}
+
+export function areVariableItemsEqual(
+  a: Record<string, string> | null | undefined,
+  b: Record<string, string>,
+): boolean {
+  if (!a) return false;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysB) {
+    if (!Object.hasOwn(a, k) || a[k] !== b[k]) {
+      return false;
+    }
+  }
+  return true;
 }

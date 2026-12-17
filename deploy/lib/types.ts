@@ -7,12 +7,18 @@ export interface PackageDescriptor {
   ref: string;
   drvPath: string | null;
   storePath: string | null;
+  outputs?: string[];
   system: string | null;
   isDerivation: boolean;
+  isNoarch?: boolean;
 }
 
 export interface TargetDerivationDescriptor extends PackageDescriptor {
   attr: string;
+}
+
+export interface LocalPathDescriptor {
+  storePath: string;
 }
 
 export interface VariableBindingSpec {
@@ -30,6 +36,17 @@ export interface VariableSpec {
   purgeOnRemove: boolean;
 }
 
+export interface NomadJobServiceSpec {
+  Name?: string;
+  PortLabel?: string;
+  Tags?: string[];
+}
+
+export interface NomadTaskGroupSpec {
+  Name?: string;
+  Services?: NomadJobServiceSpec[];
+}
+
 export interface NomadJobPayload {
   Job: {
     ID: string;
@@ -39,12 +56,14 @@ export interface NomadJobPayload {
     Datacenters?: string[];
     Type?: string;
     Meta?: Record<string, string>;
+    TaskGroups?: NomadTaskGroupSpec[];
     [key: string]: unknown;
   };
 }
 
 export interface DeployJobMeta {
   app: string;
+  jobAttr?: string;
   env: string;
   envScoped: boolean;
   jobName: string;
@@ -53,8 +72,11 @@ export interface DeployJobMeta {
   targetHost: string | null;
   targetSystem: string;
   hostSystem: string;
+  rev?: string;
   urls: DeployUrl[];
   localArtifacts: Record<string, PackageDescriptor>;
+  localDerivations?: PackageDescriptor[];
+  localPaths?: LocalPathDescriptor[];
   targetDerivations: TargetDerivationDescriptor[];
   variables: VariableSpec[];
   job: NomadJobPayload;
@@ -66,13 +88,18 @@ export type Subcommand =
   | "logs"
   | "open"
   | "rm"
+  | "status"
+  | "endpoints"
+  | "exec"
   | "secrets-sync"
   | "help";
 
 export interface CliOptions {
   command: Subcommand;
   positional: string[];
+  execCommand: string[];
   namespace?: string;
+  region?: string;
   env?: string;
   job?: string;
   flake?: string;
@@ -82,12 +109,15 @@ export interface CliOptions {
   baseDomain?: string;
   nomadAddr?: string;
   nomadToken?: string;
+  authMethod?: string;
   arcanumIdentity?: string;
   dryRun: boolean;
   skipSecrets: boolean;
   skipBuild: boolean;
   noWait: boolean;
   json: boolean;
+  all: boolean;
+  group?: string;
   task?: string;
   stderr: boolean;
   follow: boolean;

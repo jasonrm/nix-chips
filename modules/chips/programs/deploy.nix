@@ -6,6 +6,13 @@
 }:
 with lib; let
   cfg = config.programs.deploy;
+  hasProjectDir = config ? dir && (config.dir.project or null) != null;
+  defaultTokenCache =
+    if cfg.tokenCache != null
+    then cfg.tokenCache
+    else if hasProjectDir
+    then "${config.dir.data}/nomad-tokens"
+    else ".chips/nomad-tokens";
 in {
   options.programs.deploy = with types; {
     enable = mkEnableOption "nix-chips Nomad deploy CLI in this devShell";
@@ -57,19 +64,35 @@ in {
       default = null;
       description = "Default target Linux architecture such as x86_64-linux (sets DEPLOY_TARGET_SYSTEM).";
     };
+
+    authMethod = mkOption {
+      type = enum ["none" "tsidp"];
+      default = "none";
+      description = "Nomad authentication method when NOMAD_TOKEN is unset (`none` or `tsidp` OIDC).";
+    };
+
+    tokenCache = mkOption {
+      type = nullOr str;
+      default = null;
+      description = "Directory or file path for cached `tsidp` Nomad ACL tokens (sets NOMAD_TOKEN_CACHE).";
+    };
   };
 
   config = mkIf cfg.enable {
     devShell = {
       contents = [cfg.pkg];
-      environment =
-        optional (cfg.flake != null) "DEPLOY_FLAKE=${cfg.flake}"
-        ++ optional (cfg.job != null) "DEPLOY_JOB=${cfg.job}"
-        ++ optional (cfg.namespace != null) "NOMAD_NAMESPACE=${cfg.namespace}"
-        ++ optional (cfg.nomadAddr != null) "NOMAD_ADDR=${cfg.nomadAddr}"
-        ++ optional (cfg.targetHost != null) "DEPLOY_TARGET_HOST=${cfg.targetHost}"
-        ++ optional (cfg.baseDomain != null) "DEPLOY_BASE_DOMAIN=${cfg.baseDomain}"
-        ++ optional (cfg.targetSystem != null) "DEPLOY_TARGET_SYSTEM=${cfg.targetSystem}";
+      env =
+        optionalAttrs (cfg.flake != null) {DEPLOY_FLAKE = cfg.flake;}
+        // optionalAttrs (cfg.job != null) {DEPLOY_JOB = cfg.job;}
+        // optionalAttrs (cfg.namespace != null) {NOMAD_NAMESPACE = cfg.namespace;}
+        // optionalAttrs (cfg.nomadAddr != null) {NOMAD_ADDR = cfg.nomadAddr;}
+        // optionalAttrs (cfg.targetHost != null) {DEPLOY_TARGET_HOST = cfg.targetHost;}
+        // optionalAttrs (cfg.baseDomain != null) {DEPLOY_BASE_DOMAIN = cfg.baseDomain;}
+        // optionalAttrs (cfg.targetSystem != null) {DEPLOY_TARGET_SYSTEM = cfg.targetSystem;}
+        // {
+          DEPLOY_AUTH_METHOD = cfg.authMethod;
+          NOMAD_TOKEN_CACHE = defaultTokenCache;
+        };
     };
   };
 }

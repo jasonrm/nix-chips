@@ -10,14 +10,14 @@ export interface WorkspaceInfo {
 const TICKET_PATTERN = /(?:^|[^a-z0-9])([a-z]{2,6}-\d+)(?=$|[^a-z0-9])/i;
 
 /**
- * Convert an arbitrary branch, bookmark, or workspace name into a valid
+ * Convert an inferred branch, bookmark, or workspace name into a valid
  * lowercase DNS label (<= 32 chars, internal hyphens only).
  * If a ticket prefix like `eng-3189` is present, prefer that compact slug.
  */
 export function sanitizeEnvSlug(raw: string): string {
   const trimmed = raw.trim();
   const ticketMatch = trimmed.match(TICKET_PATTERN);
-  const base = ticketMatch ? ticketMatch[1]! : trimmed;
+  const base = ticketMatch?.[1] ?? trimmed;
 
   const slug = base
     .toLowerCase()
@@ -27,7 +27,31 @@ export function sanitizeEnvSlug(raw: string): string {
     .replace(/-+$/g, "");
 
   if (!slug) {
-    throw new Error(`Cannot derive a valid DNS environment slug from "${raw}".`);
+    throw new Error(
+      `Cannot derive a valid DNS environment slug from "${raw}".`,
+    );
+  }
+  return slug;
+}
+
+/**
+ * Normalize an explicit `--env` slug into a valid lowercase DNS label
+ * without applying TICKET_PATTERN truncation (preserving suffixes like
+ * `eng-4120-<10-hex>`).
+ */
+export function normalizeExplicitEnvSlug(raw: string): string {
+  const slug = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 63)
+    .replace(/-+$/g, "");
+
+  if (!slug) {
+    throw new Error(
+      `Cannot derive a valid DNS environment slug from "${raw}".`,
+    );
   }
   return slug;
 }
@@ -108,8 +132,12 @@ export function detectWorkspaceInfo(cwd: string): WorkspaceInfo {
 
   const gitRoot = runQuiet(["git", "rev-parse", "--show-toplevel"], cwd);
   if (gitRoot) {
-    const branch = runQuiet(["git", "rev-parse", "--abbrev-ref", "HEAD"], gitRoot);
-    const rev = runQuiet(["git", "rev-parse", "--short=8", "HEAD"], gitRoot) ?? "";
+    const branch = runQuiet(
+      ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+      gitRoot,
+    );
+    const rev =
+      runQuiet(["git", "rev-parse", "--short=8", "HEAD"], gitRoot) ?? "";
     return {
       root: gitRoot,
       branch: branch && branch !== "HEAD" ? branch : null,
@@ -128,8 +156,8 @@ export function inferEnvSlug(
   explicitEnv: string | undefined,
   workspace: WorkspaceInfo,
 ): string {
-  if (explicitEnv) {
-    return sanitizeEnvSlug(explicitEnv);
+  if (explicitEnv !== undefined && explicitEnv.trim() !== "") {
+    return normalizeExplicitEnvSlug(explicitEnv);
   }
   if (workspace.branch) {
     return sanitizeEnvSlug(workspace.branch);
