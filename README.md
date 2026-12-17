@@ -1,16 +1,14 @@
-nix-chips is a reproducible development environment for projects using thin wrappers around NixOS modules and custom NixOS-like modules providing configurable services and programs.
+nix-chips is a reproducible development environment, service supervision, and deployment toolkit built on Nix modules.
 
-For example, Rust projects where Rust Rover or Zed are used, each should be auto-configured to use a specific rust/cargo toolchain. Similar for PHP, Java, etc.
+For example, Rust, PHP, Node.js, and Bun projects can provision canonical toolchains (`toolchains.*`), opt-in tasks and IDE integrations (`programs.*`), local services (`services.managed` / `services.*`), and Nomad deployments (`nomadJobs.*`).
 
-[supervisord-go](https://github.com/ochinchina/supervisord) is used to run the services as it (usually) cleans up after running processes and many existing NixOS services that use systemd can be mapped to supervisord concepts. A custom [systemd-tmpfiles](https://github.com/jasonrm/systemd-tmpfiles) implementation is used to create temporary directories that would otherwise be created by systemd.
+[supervisord-go](https://github.com/ochinchina/supervisord) manages local development processes with structured readiness checks (`wait4x`), restart policies, and edge routing via HAProxy or Traefik (`project.proxy`). File, directory, shim, and `.env` synchronization is handled by the compiled `chips-sync` binary (`project.{files,directories,shims,retireFiles}` and `secrets.*`).
 
-Rather than try to force nix flakes to be impure, per-user and per-machine nix modules are used. While this does "leak" information about the user's paths to git repositories, it also means that the configuration of other users of the project are inspectable. Good for reducing "works on my machine" issues, as well as making it easier to share configurations between users.
-
-[arcanum](https://github.com/bitnixdev/arcanum) provides optional encrypted-secret support for nix-chips development shells using the [age](https://github.com/FiloSottile/age) library and per-machine SSH host keys.
+Rather than forcing Nix flakes to be impure, per-user and per-machine Nix modules can live alongside shared project modules under `nix/devShells/`.
 
 ## Nix Flake Template
 
-```
+```sh
 nix flake new -t github:jasonrm/nix-chips project-dir
 cd project-dir
 git init
@@ -19,14 +17,11 @@ nix run .#init-dev-shell <github-username>
 direnv allow
 ```
 
-```shell
-# setup secrets
-arcanum edit secrets/project.env.age
-```
-
 ## Manual Setup
 
 ### `flake.nix`
+
+`chips.lib.mkFlake` accepts either a single module/attrset or a list of composable kit modules:
 
 ```nix
 {
@@ -38,31 +33,35 @@ arcanum edit secrets/project.env.age
     chips.url = "github:jasonrm/nix-chips";
     chips.inputs.nixpkgs.follows = "nixpkgs";
     chips.inputs.nixpkgs-staging.follows = "nixpkgs-staging";
-
-    arcanum.url = "github:bitnixdev/arcanum";
-    arcanum.inputs.nixpkgs.follows = "nixpkgs";
-    arcanum.inputs.nixpkgs-staging.follows = "nixpkgs-staging";
-    arcanum.inputs.chips.follows = "chips";
   };
 
-  outputs = inputs @ {chips, arcanum, ...}:
-    chips.lib.mkFlake {
-      inherit inputs;
-      sources = {
-        devShells = ./nix/devShells;
-        packages = ./nix/packages;
-        nixosModules = ./nix/nixosModules;
-        dockerImages = ./nix/dockerImages;
-      };
-      modules.chips = [arcanum.chipsModules.default];
-      nixpkgs.overlays = [arcanum.overlays.default];
-    };
+  outputs = inputs @ {chips, ...}:
+    chips.lib.mkFlake [
+      # Optional external kits (e.g. org defaults or secrets decryptor modules)
+      {
+        inherit inputs;
+        sources = {
+          devShells = ./nix/devShells;
+          packages = ./nix/packages;
+          nixosModules = ./nix/nixosModules;
+          dockerImages = ./nix/dockerImages;
+          nomadJobs = ./nix/nomadJobs;
+        };
+      }
+    ];
 }
 ```
 
+### `chips.lib`
+
+- `chips.lib.apiVersion`: `2`
+- `chips.lib.capabilities`: `{ nomadJobs = true; secrets = true; files = true; managedServices = true; chipsSync = true; }`
+- `chips.lib.testing.evalModule` / `chips.lib.testing.mkEvalCheck`: module evaluation helpers with enforced `assertions` and `warnings`
+- `chips.lib.traefik`: Traefik `hostRegexp` / `withDomains` helpers
+
 ### `.envrc`
 
-```
+```sh
 if ! has nix_direnv_version || ! nix_direnv_version 3.1.2; then
   source_url "https://raw.githubusercontent.com/nix-community/nix-direnv/3.1.2/direnvrc" "sha256-Di03ad3a0ueGi6CGrfhrQzyGdQIg9APXIPCAMNQgWYM="
 fi
@@ -72,40 +71,42 @@ if [[ -z "${PROFILE:-}" && ! -f "nix/devShells/${USER}.nix" && ! -f "nix/devShel
   dev_shell=default
 fi
 use flake ".#${dev_shell}"
-# layout php
-# layout node
 ```
 
 `.envrc` is committed to the repository. Use `.envrc.private` for local overrides.
 
-### devShell hooks
+### Directory & Workspace Layout
 
-Routine no-op messages (unchanged mutable files, already-configured loopback
-aliases and DNS resolvers) are quiet by default. To show them, put
-`export NIX_CHIPS_VERBOSE=1` in `.envrc.private` (loaded before `use flake`),
-then run `direnv reload`. Unset it or set it to `0` to restore quiet output.
-The same flag works with `nix develop` and standalone setup commands.
-File creation/change notices, diffs, setup actions, warnings, and errors remain
-visible. This flag does not control direnv's own logging or custom hooks.
-Custom hooks can use `if [ "${NIX_CHIPS_VERBOSE:-0}" = 1 ]; then ...; fi`
-for their routine status messages.
+- `dir.project`: `null` by default (bare shells without `dir.project` or setup hooks do not create `.chips/`). Set to your checkout root (e.g. `"/path/to/repo"`) to anchor runtime state.
+- `dir.data`: defaults to `"${dir.project}/.chips"` when `dir.project != null` (or `".chips"`).
+- `dir.log`: defaults to `"${dir.data}/logs"`.
+- `workspace.{root,repositories,allowJjWorkspaces}`: declare multi-repository checkouts and automatically include sibling `.jj-workspaces` directories in `devShell.allowedProjectDirectories`.
 
-Modules contribute two kinds of hooks. `devShell.activationHooks` run on every activation and only export environment (for example loading decrypted env files). `devShell.shellHooks` are the setup hooks that write project state: symlinked generated configs (`Taskfile.yml`, `lefthook.yml`, ...), decrypted secrets, mutable files.
+### `devShell.env`, `devShell.pathAdditions`, and `devShell.hooks`
 
-Setup hooks run once per *generation* per entry directory. A generation is one fresh evaluation of the flake by nix-direnv, which happens on `direnv reload` or when `flake.nix` / `flake.lock` is newer than the cache. Entering the directory again or opening a new terminal only reloads the cached environment. Concurrent setup runs that share `dir.data` are serialized across the generation check, hooks, and marker update. Consequences:
+`devShell.env` exports shell-escaped environment variables (`attrsOf str`), and `devShell.pathAdditions` safely appends absolute or project-relative directories to `PATH`.
 
-- `direnv reload` re-applies the configuration and recreates deleted generated files. There is no force flag.
-- Edits to files nix-direnv does not watch (for example `nix/devShells/*.nix`) take effect on the next `direnv reload`.
-- A cached shell that is older than a generation already applied from another directory prints `nix-chips: setup hooks skipped ...` and writes nothing until it is reloaded.
-- `nix develop` runs the setup hooks on every entry.
+`devShell.hooks` replaces raw shell/activation hooks with named, phase-ordered hooks:
 
-Markers live at `<dir.data>/.dev-shell.gen` and `<dir.data>/.dev-shell.gen.d/`; the setup lock is `<dir.data>/.dev-shell.lock`. Delete `.dev-shell.gen` to reset.
+- `phase`: `"dirs" | "secrets" | "files" | "setup" | "activate"`
+- `after` / `before`: explicit dependency edges within a phase (checked for cycles and unknown hooks at Nix evaluation time)
+- `when`:
+  - `"generation"` (default): runs once per `nix-direnv` cache generation per entry directory
+  - `"always"`: runs on every shell entry, including cached `direnv` entries
+  - `{ watchFiles = [ ... ]; }`: re-runs whenever the generation changes or any watched file's presence/mtime/size/sha256 changes (stamp stored at `<dir.data>/.dev-shell.watch.<hookName>`)
+- `onError`: `"fail"` (abort setup, skip stamp) or `"warn"` (log warning, continue, skip stamp so it retries next entry)
+
+Non-`activate` phases run inside an isolated modern Bash process (`dev-shell-setup`), preventing `set -euo pipefail` or internal variables from leaking into interactive shells or `direnv`. Only `phase = "activate"` hooks are sourced in the outer shell (for environment exports).
+
+Routine no-op messages are quiet by default; set `export NIX_CHIPS_VERBOSE=1` in `.envrc.private` and run `direnv reload` to enable verbose output.
+
+Markers live at `<dir.data>/.dev-shell.gen`, `<dir.data>/.dev-shell.gen.d/`, and `<dir.data>/.dev-shell.watch.<hookName>`; the setup lock is `<dir.data>/.dev-shell.lock`. Delete `.dev-shell.gen` to reset generation-gated hooks.
 
 ### Sibling checkouts sharing one flake
 
-When several sibling directories use the same flake (`use flake path:../dev-env#...`), give them one nix-direnv cache so that a `direnv reload` in any of them renews the environment for all; the others pick it up on their next entry and refresh their per-directory outputs once. nix-direnv keys its cache file on the exact `use flake` string and stores it in `direnv_layout_dir`, so every sibling must use the identical string and the same layout dir:
+When several sibling directories use the same flake (`use flake path:../dev-env#...`), give them one `nix-direnv` cache so that a `direnv reload` in any of them renews the environment for all:
 
-```
+```sh
 flake_dir=$(realpath ../dev-env)   # inside the flake repository itself: realpath .
 direnv_layout_dir() {
   echo "${XDG_CACHE_HOME:-$HOME/.cache}/direnv/layouts/$(sha1sum <<<"$flake_dir" | head -c40)-$(basename "$flake_dir")"
@@ -113,32 +114,52 @@ direnv_layout_dir() {
 use flake "path:$flake_dir#${USER}${PROFILE:+.${PROFILE}}"
 ```
 
-`--override-input` arguments are not part of that key. Prefer `direnv reload` over `nix-direnv-reload`, which is written for whichever sibling evaluated last. Do not mix different `use flake` strings in one layout dir; nix-direnv clears the whole cache on renewal, so they would evict each other.
+`--override-input` arguments are not part of that key. Prefer `direnv reload` over `nix-direnv-reload`.
 
-## Mutable project files
+## Declarative Files, Directories & Shims (`project.*`)
 
-Use `project.mutableFiles` for repository-local configuration that an application must be able to modify. Unlike a Nix store symlink, each file is copied into the project. Existing files are diffed and backed up as `<name>.<hash>.bak` before replacement.
+Use `project.directories`, `project.shims`, `project.files`, and `project.retireFiles` (powered by `chips-sync`) instead of ad-hoc setup scripts:
 
 ```nix
 {pkgs, ...}: let
   json = pkgs.formats.json {};
 in {
-  project.mutableFiles = {
-    ".zed/settings.json" = {
-      source = json.generate "zed-settings.json" {
-        format_on_save = "on";
-      };
-      merge = "json";
-    };
+  project = {
+    directories."${config.dir.data}/cache".mode = "0755";
+    shims.my-tool = pkgs.hello;
 
-    ".toolrc".text = ''
-      managed=true
-    '';
+    files = {
+      ".zed/settings.json" = {
+        targets = ["."];
+        strategy = "merge"; # "symlink" | "copy" | "merge" | "jsonPatch" | "dirSync"
+        format = "jsonc";   # "raw" | "json" | "jsonc" | "toml" | "yaml"
+        source = json.generate "zed-settings.json" {
+          format_on_save = "on";
+        };
+        backup = "dataDir"; # stores backups in <dir.data>/backups/
+        gitIgnore = true;
+      };
+
+      ".toolrc" = {
+        strategy = "copy";
+        text = ''
+          managed=true
+        '';
+      };
+    };
   };
 }
 ```
 
-The `json`, `toml`, and `yaml` merge modes recursively overlay the Nix-managed source onto the existing file, preserving keys that exist only in the local file. The default merge mode is `none`. Paths are relative to `dir.project`, or to the directory where the shell is entered when `dir.project` is unset.
+## Encrypted Secrets (`secrets.*`)
+
+Enable `secrets.enable = true` to compose multi-root ciphertext trees (`secrets.sources`), declare collections (`secrets.collections`), compose runtime `.env` files (`secrets.composedEnv`), and validate key schemas without writing plaintext secrets to `/nix/store`. Set `secrets.decryptCommand` or pair with an external decryptor flake module (such as `arcanum`).
+
+## Toolchains, Programs & Services
+
+- **Toolchains (`toolchains.{nodejs,bun,php,rust}`)**: pure runtime provisioning without opinionated tasks or git hooks.
+- **Programs (`programs.*`)**: opt-in Taskfile, Lefthook, Zed, Jujutsu, Rust, PHP, Lego, Deploy, and Supervisord presets (`enableHooks = false` by default).
+- **Services (`services.managed` & `services.*`)**: native service modules (`haproxy`, `mysql`, `phpfpm`, `redis`, `rabbitmq`, `mailpit`, `victorialogs`, `garage`, `elasticmq`, etc.) with central `ports.allocations` collision checking and unified `project.proxy` (`"haproxy" | "traefik" | "none"`).
 
 ## Use
 
@@ -150,20 +171,7 @@ supervisord-debug
 task lego-renew
 ```
 
-### Task terminal status
-
-The nix-chips overlay supplies `pkgs.go-task` from
-[jasonrm/task's osc-7501 branch](https://github.com/jasonrm/task/tree/osc-7501),
-pinned in `flake.lock`. Task reports its own lifecycle through OSC 7501 for
-Rex and other supporting terminals.
-
-Reporting defaults to `auto` (terminal stderr, outside CI and `TERM=dumb`).
-Use `--terminal-status=auto|always|never` or `TASK_TERMINAL_STATUS` to control
-it; even `always` keeps redirected stderr clean.
-
-Reload the development shell to pick up the package and regenerate `Taskfile.yml`.
-Run `nix build .#checks.aarch64-darwin.taskfile` to check generation and real Task
-execution (substitute your system as needed).
+`programs.taskfile` uses upstream `pkgs.go-task` from nixpkgs directly.
 
 ## Docs
 

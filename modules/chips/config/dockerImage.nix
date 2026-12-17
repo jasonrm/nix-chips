@@ -1,61 +1,25 @@
 {
-  system,
   pkgs,
   lib,
   config,
   ...
-}:
-with lib; let
-  inherit (lib) mapAttrs types;
-  inherit (pkgs.writers) writeBashBin;
-  inherit (pkgs.stdenv) isDarwin;
-  inherit (pkgs) symlinkJoin mkShell dockerTools;
+}: let
+  inherit (lib) mapAttrs mkOption optionalAttrs types;
+  inherit (pkgs) dockerTools;
 
   cfg = config.dockerImages;
 
-  baseImage = dockerTools.buildImage {
-    name = "baseContents";
-    copyToRoot = cfg.baseContents;
-  };
+  preEntry = image:
+    pkgs.writeShellScriptBin "pre-entry" ''
+      echo preEntry: entryCommands
+      ${lib.concatStringsSep "\n" image.entryCommands}
 
-  preEntry = image: (pkgs.writeShellScriptBin "pre-entry" ''
-    echo preEntry: entryCommands
-    ${lib.concatStringsSep "\n" image.entryCommands}
+      echo preEntry: tmp
+      ${pkgs.coreutils}/bin/mkdir -p /tmp/ && ${pkgs.coreutils}/bin/chmod 1777 /tmp/
 
-    echo preEntry: tmp
-    mkdir -p /tmp/ && chmod 1777 /tmp/
-
-    echo preEntry: done
-    exec ${pkgs.dumb-init}/bin/dumb-init $*
-  '');
-
-  nonRootShadowSetup = {
-    user,
-    uid,
-    gid ? uid,
-  }:
-    with pkgs; [
-      (writeTextDir "etc/shadow" ''
-        root:!x:::::::
-        nobody:!:1::::::
-        ${user}:!:::::::
-      '')
-      (writeTextDir "etc/passwd" ''
-        root:x:0:0::/root:${runtimeShell}
-        nobody:x:65534:65534:Unprivileged account (don't use!):/var/empty:/run/current-system/sw/bin/nologin
-        ${user}:x:${toString uid}:${toString gid}::/home/${user}:
-      '')
-      (writeTextDir "etc/group" ''
-        root:x:0:
-        nogroup:x:65534:
-        ${user}:x:${toString gid}:
-      '')
-      (writeTextDir "etc/gshadow" ''
-        root:x::
-        nobody:!:1::::::
-        ${user}:x::
-      '')
-    ];
+      echo preEntry: done
+      exec ${pkgs.dumb-init}/bin/dumb-init -- "$@"
+    '';
 
   dockerImageOption = with types; {
     options = {
@@ -86,9 +50,7 @@ with lib; let
     };
   };
 in {
-  imports = [
-    # paths to other modules
-  ];
+  imports = [];
 
   options = with types; {
     dockerImages = {
@@ -111,18 +73,18 @@ in {
   config = {
     dockerImages.output =
       mapAttrs (
-        k: image: (dockerTools.buildImage {
+        k: image: (dockerTools.buildLayeredImage {
           name = k;
-          fromImage = baseImage;
           extraCommands = lib.concatStringsSep "\n" image.extraCommands;
-          copyToRoot = image.contents;
-          # WIP
-          #  ++ (nonRootShadowSetup { user = "http"; uid = 999; })
+          contents = cfg.baseContents ++ image.contents;
           config =
             image.config
+            // optionalAttrs (image.command != []) {
+              Cmd = image.command;
+            }
             // {
               Entrypoint = ["${preEntry image}/bin/pre-entry"];
-              Env = (image.config.Env or []) ++ ["IS_DOCKER=1"];
+              Env = image.environment ++ (image.config.Env or []) ++ ["IS_DOCKER=1"];
             };
         })
       )

@@ -10,24 +10,11 @@
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.nixpkgs-staging.follows = "nixpkgs-staging";
     };
-
-    arcanum.url = "github:bitnixdev/arcanum";
-    arcanum.inputs.nixpkgs.follows = "nixpkgs";
-    arcanum.inputs.nixpkgs-staging.follows = "nixpkgs-staging";
-    arcanum.inputs.chips.follows = "chips";
-
-    # rust-overlay = {
-    #   url = "github:oxalica/rust-overlay";
-    #   inputs.nixpkgs.follows = "nixpkgs";
-    # };
   };
 
-  outputs = inputs @ {
-    chips,
-    arcanum,
-    # rust-overlay,
-    ...
-  }:
+  outputs = inputs @ {chips, ...}:
+  # Pass a single attrset or a list of composable kit modules:
+  # chips.lib.mkFlake [ myOrgKit { inherit inputs; sources.devShells = ./nix/devShells; } ]
     chips.lib.mkFlake {
       inherit inputs;
       # Generate new devShells with `nix run .#init-dev-shell <GITHUB_USERNAME>`
@@ -35,10 +22,6 @@
       # sources.packages = ./nix/packages;
       # sources.nixosModules = ./nix/nixosModules;
       # sources.dockerImages = ./nix/dockerImages;
-      modules.chips = [arcanum.chipsModules.default];
-      nixpkgs.overlays = [
-        arcanum.overlays.default
-        # rust-overlay.overlays.default
-      ];
+      # sources.nomadJobs = ./nix/nomadJobs;
     };
 }

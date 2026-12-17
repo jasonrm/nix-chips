@@ -19,7 +19,7 @@ with nixpkgs.lib; let
         acc (builtins.attrNames ret)
     ) {}
     systems;
-  inherit (import ./discovery.nix {lib = nixpkgs.lib;}) devShellName nixFileName nixFilesIn;
+  inherit (import ./discovery.nix {lib = nixpkgs.lib;}) devShellName entryName listToUniqueAttrs nixFilesIn;
 
   contextInputs = cfg.inputs;
   projectSelf = contextInputs.self or self;
@@ -40,18 +40,27 @@ with nixpkgs.lib; let
       overlays = [overlay];
     };
 
-  callPackageFiles = pkgs: files:
-    listToAttrs (map (path: nameValuePair (nixFileName path) (pkgs.callPackage path {})) files);
+  pkgsBySystem = genAttrs cfg.systems pkgsFor;
+  getPkgs = system: pkgsBySystem.${system} or (pkgsFor system);
 
-  callAppFiles = pkgs: files:
-    listToAttrs (
-      map (
-        path:
-          nameValuePair (nixFileName path) (
-            removeAttrs (pkgs.callPackage path {}) ["override" "overrideDerivation"]
-          )
-      )
-      files
+  callPackageEntries = context: pkgs: entries:
+    listToUniqueAttrs context (
+      map (entry: {
+        inherit (entry) name;
+        sourcePath = entry.path;
+        value = pkgs.callPackage entry.path {};
+      })
+      entries
+    );
+
+  callAppEntries = pkgs: entries:
+    listToUniqueAttrs "app" (
+      map (entry: {
+        inherit (entry) name;
+        sourcePath = entry.path;
+        value = removeAttrs (pkgs.callPackage entry.path {}) ["override" "overrideDerivation"];
+      })
+      entries
     );
 
   filesOrEmpty = directory:
@@ -77,29 +86,75 @@ with nixpkgs.lib; let
 
   chipsAppsDir = nixFilesIn ../apps;
 
-  # via: https://github.com/numtide/flake-utils/issues/16#issuecomment-1647192629
+  perSystemOutputNames = [
+    "apps"
+    "checks"
+    "devShells"
+    "packages"
+    "legacyPackages"
+  ];
+
+  mergePerSystemAttr = existing: incoming:
+    foldl' (
+      acc: sys:
+        acc
+        // {
+          ${sys} = (acc.${sys} or {}) // (incoming.${sys} or {});
+        }
+    )
+    existing (builtins.attrNames incoming);
+
   mergeOutputs = let
-    inherit (builtins) length;
-    inherit (nixpkgs.lib.attrsets) recursiveUpdateUntil;
-    mergeDepth = depth:
-      recursiveUpdateUntil (
-        path: l: r:
-          length path > depth
-      );
+    mergeOne = acc: item:
+      foldl' (
+        a: key: let
+          prev = a.${key} or null;
+          next = item.${key};
+        in
+          a
+          // {
+            ${key} =
+              if builtins.elem key perSystemOutputNames
+              then mergePerSystemAttr (a.${key} or {}) next
+              else if builtins.isAttrs prev && builtins.isAttrs next && !(isDerivation prev) && !(isDerivation next)
+              then prev // next
+              else next;
+          }
+      )
+      acc (builtins.attrNames item);
   in
-    builtins.foldl' (mergeDepth 2) {};
+    foldl' mergeOne {};
 
   useApps = appsDir: let
-    allApps = chipsAppsDir ++ filesOrEmpty appsDir;
+    allApps =
+      map (path: {
+        name = entryName ../apps path;
+        inherit path;
+      })
+      chipsAppsDir
+      ++ optionals (appsDir != null) (
+        map (path: {
+          name = entryName appsDir path;
+          inherit path;
+        }) (nixFilesIn appsDir)
+      );
   in
     (eachSupportedSystem (
       system: {
-        apps = callAppFiles (pkgsFor system) allApps;
+        apps = callAppEntries pkgsBySystem.${system} allApps;
       }
     )).apps;
 
   mkPackagesOverlay = packagesDir: final: prev:
-    callPackageFiles prev (filesOrEmpty packagesDir);
+    if packagesDir != null
+    then
+      callPackageEntries "package" prev (
+        map (path: {
+          name = entryName packagesDir path;
+          inherit path;
+        }) (nixFilesIn packagesDir)
+      )
+    else {};
 
   readDeployEnv = name: default: let
     val = builtins.getEnv name;
@@ -142,7 +197,7 @@ with nixpkgs.lib; let
           inputs = contextInputs;
           modulesPath = pkgs.path + "/nixos/modules";
           deploy = deployContext;
-          targetPkgs = pkgsFor deployContext.targetSystem;
+          targetPkgs = getPkgs deployContext.targetSystem;
         }
         // extraSpecialArgs;
     };
@@ -161,13 +216,14 @@ with nixpkgs.lib; let
   in
     (eachSupportedSystem (
       system: let
-        pkgs = pkgsFor system;
-        shells = listToAttrs (
-          map (name: {
-            name = devShellName devShellsDir name;
+        pkgs = pkgsBySystem.${system};
+        shells = listToUniqueAttrs "devShell" (
+          map (path: {
+            name = devShellName devShellsDir path;
+            sourcePath = path;
             value = evalChipsModules {
               inherit pkgs system;
-              modules = modules ++ [name];
+              modules = modules ++ [path];
             };
           })
           nixFiles
@@ -191,7 +247,7 @@ with nixpkgs.lib; let
   in
     (eachSupportedSystem (
       system: let
-        pkgs = pkgsFor system;
+        pkgs = pkgsBySystem.${system};
       in {
         legacyPackages = foldl recursiveUpdate {} (
           map (nixFile: let
@@ -215,7 +271,7 @@ with nixpkgs.lib; let
   in
     (eachSupportedSystem (
       system: let
-        pkgs = pkgsFor system;
+        pkgs = pkgsBySystem.${system};
       in {
         legacyPackages = foldl recursiveUpdate {} (
           map (nixFile: let
@@ -234,7 +290,12 @@ with nixpkgs.lib; let
   usePackages = packagesDir:
     (eachSupportedSystem (
       system: {
-        packages = callPackageFiles (pkgsFor system) (nixFilesIn packagesDir);
+        packages = callPackageEntries "package" pkgsBySystem.${system} (
+          map (path: {
+            name = entryName packagesDir path;
+            inherit path;
+          }) (nixFilesIn packagesDir)
+        );
       }
     )).packages;
 
@@ -243,31 +304,34 @@ with nixpkgs.lib; let
     modules,
   }: let
     checks = nixFilesIn checksDir;
+    linuxSystems = builtins.filter (hasSuffix "-linux") cfg.systems;
     makeCheck = system: check:
       (import ./makeCheck.nix) (import check) {
         self = {
           nixosModules.default = combineNixosModules modules;
           overlays.default = overlay;
         };
-        pkgs = pkgsFor system;
+        pkgs = pkgsBySystem.${system};
       };
   in
-    ((eachSystem ["x86_64-linux"]) (system: {
-      checks = listToAttrs (
+    ((eachSystem linuxSystems) (system: {
+      checks = listToUniqueAttrs "check" (
         map (check: {
-          name = nixFileName check;
+          name = entryName checksDir check;
+          sourcePath = check;
           value = makeCheck system check;
         })
         checks
       );
-    })).checks;
+    })).checks or {
+    };
 
   useHomeConfigurations = {
     homeConfigurationsDir,
     modules,
     specialArgs ? {},
   }: let
-    onlyHomeNix = path: hasSuffix "home.nix" (baseNameOf path);
+    onlyHomeNix = path: baseNameOf path == "home.nix";
 
     configurations = map (n: {
       name = builtins.baseNameOf (builtins.dirOf n);
@@ -276,19 +340,20 @@ with nixpkgs.lib; let
   in
     (eachSupportedSystem (
       system: let
-        pkgs = pkgsFor system;
+        pkgs = pkgsBySystem.${system};
       in {
         results = {
-          homeConfigurations = listToAttrs (
+          homeConfigurations = listToUniqueAttrs "homeConfiguration" (
             map (
-              configuration:
-                nameValuePair configuration.name (
-                  home-manager.lib.homeManagerConfiguration {
-                    inherit pkgs;
-                    extraSpecialArgs = specialArgs;
-                    modules = modules ++ [configuration.path];
-                  }
-                )
+              configuration: {
+                inherit (configuration) name;
+                sourcePath = configuration.path;
+                value = home-manager.lib.homeManagerConfiguration {
+                  inherit pkgs;
+                  extraSpecialArgs = specialArgs;
+                  modules = modules ++ [configuration.path];
+                };
+              }
             )
             configurations
           );
@@ -301,7 +366,7 @@ with nixpkgs.lib; let
     modules,
     specialArgs,
   }: let
-    onlyDefaultNix = path: hasSuffix "default.nix" (baseNameOf path);
+    onlyDefaultNix = path: baseNameOf path == "default.nix";
 
     allDefaultNix = builtins.filter onlyDefaultNix (nixFilesIn nixosConfigurationsDir);
     configurations =
@@ -315,33 +380,35 @@ with nixpkgs.lib; let
       })
       allDefaultNix;
 
-    nixosConfigurations = builtins.listToAttrs (
+    nixosConfigurations = listToUniqueAttrs "nixosConfiguration" (
       map (
-        configuration:
-          nameValuePair configuration.name (
-            nixpkgs.lib.nixosSystem {
-              system = configuration.system;
-              specialArgs =
-                specialArgs
-                // {
-                  inherit home-manager sharedChipModules nixosShimModules;
-                  name = configuration.name;
-                  nodes = nixosConfigurations;
-                };
-              modules =
-                [
-                  (
-                    {...}: {
-                      config = {
-                        nixpkgs.overlays = [overlay];
-                      };
-                    }
-                  )
-                ]
-                ++ modules
-                ++ [configuration.path];
-            }
-          )
+        configuration: {
+          inherit (configuration) name;
+          sourcePath = configuration.path;
+          value = nixpkgs.lib.nixosSystem {
+            system = configuration.system;
+            specialArgs =
+              specialArgs
+              // {
+                inherit home-manager sharedChipModules;
+                name = configuration.name;
+                nodes = nixosConfigurations;
+              };
+            modules =
+              [
+                (
+                  {...}: {
+                    config = {
+                      nixpkgs.overlays = [overlay];
+                      nixpkgs.config = mapAttrs (_: mkDefault) cfg.nixpkgs.config;
+                    };
+                  }
+                )
+              ]
+              ++ modules
+              ++ [configuration.path];
+          };
+        }
       )
       configurations
     );
@@ -355,7 +422,7 @@ with nixpkgs.lib; let
     specialArgs,
     nixosConfigurations ? {},
   }: let
-    onlyDefaultNix = path: hasSuffix "default.nix" (baseNameOf path);
+    onlyDefaultNix = path: baseNameOf path == "default.nix";
 
     configurations = map (n: {
       name = builtins.baseNameOf (builtins.dirOf n);
@@ -366,33 +433,35 @@ with nixpkgs.lib; let
       path = n;
     }) (builtins.filter onlyDefaultNix (nixFilesIn darwinConfigurationsDir));
 
-    darwinConfigurations = builtins.listToAttrs (
+    darwinConfigurations = listToUniqueAttrs "darwinConfiguration" (
       map (
-        configuration:
-          nameValuePair configuration.name (
-            darwinLib.darwinSystem {
-              system = configuration.system;
-              specialArgs =
-                specialArgs
-                // {
-                  inherit home-manager sharedChipModules nixosConfigurations;
-                  name = configuration.name;
-                  nodes = darwinConfigurations;
-                };
-              modules =
-                [
-                  (
-                    {...}: {
-                      config = {
-                        nixpkgs.overlays = [overlay];
-                      };
-                    }
-                  )
-                ]
-                ++ modules
-                ++ [configuration.path];
-            }
-          )
+        configuration: {
+          inherit (configuration) name;
+          sourcePath = configuration.path;
+          value = darwinLib.darwinSystem {
+            system = configuration.system;
+            specialArgs =
+              specialArgs
+              // {
+                inherit home-manager sharedChipModules nixosConfigurations;
+                name = configuration.name;
+                nodes = darwinConfigurations;
+              };
+            modules =
+              [
+                (
+                  {...}: {
+                    config = {
+                      nixpkgs.overlays = [overlay];
+                      nixpkgs.config = mapAttrs (_: mkDefault) cfg.nixpkgs.config;
+                    };
+                  }
+                )
+              ]
+              ++ modules
+              ++ [configuration.path];
+          };
+        }
       )
       configurations
     );
@@ -431,12 +500,12 @@ with nixpkgs.lib; let
 
   dockerImages = optionalAttrs (cfg.sources.dockerImages != null) (useDockerImages {
     dockerImagesDir = cfg.sources.dockerImages;
-    modules = nixChipModules ++ nixosShimModules ++ sharedChipModules;
+    modules = [../modules/chips/config/dockerImage.nix];
   });
 
   nomadJobs = optionalAttrs (cfg.sources.nomadJobs != null) (useNomadJobs {
     nomadJobsDir = cfg.sources.nomadJobs;
-    modules = nixChipModules ++ nixosShimModules ++ sharedChipModules;
+    modules = [../modules/chips/config/nomadJob.nix] ++ cfg.modules.nomadJobs;
   });
 
   checks = optionalAttrs (cfg.sources.checks != null) (useChecks {
@@ -452,13 +521,20 @@ with nixpkgs.lib; let
     specialArgs = cfg.specialArgs.nixos;
   });
 
-  darwinConfigurations = optionalAttrs (cfg.sources.darwinConfigurations != null && cfg.darwin.lib != null) (useDarwinConfigurations {
-    inherit nixosConfigurations;
-    darwinConfigurationsDir = cfg.sources.darwinConfigurations;
-    darwinLib = cfg.darwin.lib;
-    modules = darwinChipModules ++ cfg.modules.darwin ++ sharedChipModules;
-    specialArgs = cfg.specialArgs.darwin;
-  });
+  darwinConfigurations =
+    if cfg.sources.darwinConfigurations != null
+    then
+      if cfg.darwin.lib == null
+      then throw "nix-chips: `sources.darwinConfigurations` is set, so `darwin.lib` (e.g. inputs.nix-darwin.lib) must be provided."
+      else
+        useDarwinConfigurations {
+          inherit nixosConfigurations;
+          darwinConfigurationsDir = cfg.sources.darwinConfigurations;
+          darwinLib = cfg.darwin.lib;
+          modules = darwinChipModules ++ cfg.modules.darwin ++ sharedChipModules;
+          specialArgs = cfg.specialArgs.darwin;
+        }
+    else {};
 
   homeConfigurations = optionalAttrs (cfg.sources.homeConfigurations != null) (useHomeConfigurations {
     homeConfigurationsDir = cfg.sources.homeConfigurations;
@@ -479,7 +555,7 @@ with nixpkgs.lib; let
 
   perSystemAttrs = eachSupportedSystem (
     system: let
-      pkgs = pkgsFor system;
+      pkgs = pkgsBySystem.${system};
     in
       {formatter = pkgs.alejandra;}
       // cfg.perSystem {
@@ -506,7 +582,7 @@ in
   mergeOutputs [
     {legacyPackages = homeConfigurations;}
     {legacyPackages = nomadJobs;}
-    perSystemAttrs
     chipsOutput
+    perSystemAttrs
     cfg.outputs
   ]

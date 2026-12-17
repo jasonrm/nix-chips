@@ -7,6 +7,9 @@
   inherit (lib) mkOption types;
   cfg = config.project;
 
+  loopbackRegex = "^127\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$";
+  domainSuffixRegex = "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$";
+
   # Deterministic per-project IP in 127.0.0.0/8, derived from project.name.
   # Avoids 127.0.0.0 and 127.0.0.1 by clamping the last octet to [2, 254].
   hashedAddress = name: let
@@ -47,16 +50,18 @@ in {
   config = {
     assertions = [
       {
-        assertion = lib.hasPrefix "127." cfg.address;
-        message = "project.address must be in the 127.0.0.0/8 range, got: ${cfg.address}";
+        assertion = builtins.match loopbackRegex cfg.address != null;
+        message = "project.address must be a valid IPv4 address in the 127.0.0.0/8 range, got: ${cfg.address}";
+      }
+      {
+        assertion = builtins.match domainSuffixRegex cfg.domainSuffix != null;
+        message = "project.domainSuffix must be a valid lowercase DNS suffix (labels of [a-z0-9-]), got: ${cfg.domainSuffix}";
       }
     ];
 
-    devShell = {
-      environment = [
-        "DOMAIN_SUFFIX=${cfg.domainSuffix}"
-        "LOOPBACK_ADDRESS=${cfg.address}"
-      ];
+    devShell.env = {
+      DOMAIN_SUFFIX = cfg.domainSuffix;
+      LOOPBACK_ADDRESS = cfg.address;
     };
   };
 }

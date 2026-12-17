@@ -1,5 +1,32 @@
 {lib, ...}: let
   inherit (lib) mkOption types;
+
+  perSystemType = lib.mkOptionType {
+    name = "perSystemFunction";
+    description = "function returning per-system flake outputs";
+    check = builtins.isFunction;
+    merge = _loc: defs: args:
+      builtins.foldl' (
+        acc: def: let
+          res = def.value args;
+        in
+          builtins.foldl' (
+            inner: key: let
+              prev = inner.${key} or null;
+              next = res.${key};
+            in
+              inner
+              // {
+                ${key} =
+                  if builtins.isAttrs prev && builtins.isAttrs next && !(lib.isDerivation prev) && !(lib.isDerivation next)
+                  then prev // next
+                  else next;
+              }
+          )
+          acc (builtins.attrNames res)
+      ) {}
+      defs;
+  };
 in {
   options = {
     inputs = mkOption {
@@ -14,7 +41,7 @@ in {
     };
 
     outputs = mkOption {
-      type = types.attrs;
+      type = types.lazyAttrsOf types.raw;
       default = {};
       description = "Extra top-level flake outputs (e.g. templates, lib) merged over the generated outputs.";
     };
@@ -105,7 +132,7 @@ in {
 
     nixpkgs = {
       config = mkOption {
-        type = types.attrs;
+        type = types.lazyAttrsOf types.raw;
         default = {};
         description = "Nixpkgs configuration passed to imported package sets.";
       };
@@ -141,23 +168,29 @@ in {
         default = [];
         description = "Additional Home Manager modules included in home configurations.";
       };
+
+      nomadJobs = mkOption {
+        type = types.listOf types.raw;
+        default = [];
+        description = "Additional nix-chips modules included in Nomad job evaluations.";
+      };
     };
 
     specialArgs = {
       nixos = mkOption {
-        type = types.attrs;
+        type = types.lazyAttrsOf types.raw;
         default = {};
         description = "Extra specialArgs passed to NixOS system evaluations.";
       };
 
       darwin = mkOption {
-        type = types.attrs;
+        type = types.lazyAttrsOf types.raw;
         default = {};
         description = "Extra specialArgs passed to nix-darwin system evaluations.";
       };
 
       home = mkOption {
-        type = types.attrs;
+        type = types.lazyAttrsOf types.raw;
         default = {};
         description = "Extra specialArgs passed to Home Manager evaluations.";
       };
@@ -170,7 +203,7 @@ in {
     };
 
     perSystem = mkOption {
-      type = types.functionTo types.attrs;
+      type = perSystemType;
       default = {...}: {};
       description = "Function producing additional per-system flake outputs such as packages and apps. Called with `{pkgs, system, inputs, self}`.";
     };

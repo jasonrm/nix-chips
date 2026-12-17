@@ -1,18 +1,22 @@
 {config, ...}: {
   config = {
-    # arcanum = {
-    #   identity = "~/.ssh/id_ed25519";
-    #   relativeRoot = ../../.; # Relative root directory for the repository in the nix store
+    # project.name = "my-project";
+    # dir.project = "/path/to/checkout";
+
+    # devShell.env = {
+    #   APP_ENV = "local";
     # };
 
-    # arcanum.files.project-env = {
-    #   source = "secrets/project.env.age";
-    #   dest = "${config.dir.data}/.env.project";
-    #   isEnvFile = true;
+    # devShell.hooks.greet = {
+    #   phase = "setup";
+    #   when = "generation";
+    #   script = ''
+    #     echo "Initialized devShell for ${config.project.name}"
+    #   '';
     # };
 
+    # toolchains.rust.enable = true;
     # programs.supervisord.enable = true;
     # services.mysql.enable = true;
-    # programs.rust.enable = true;
   };
 }

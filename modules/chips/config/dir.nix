@@ -2,67 +2,126 @@
   lib,
   pkgs,
   config,
-  chips,
+  options,
   ...
 }: let
+  inherit (lib) mapAttrsToList mkIf mkMerge mkOption optionalAttrs optionalString types unique;
   cfg = config.dir;
-in
-  with lib; {
-    imports = [];
+  wsCfg = config.workspace;
 
-    options = with types; {
-      dir = {
-        project = mkOption {
-          type = nullOr str;
-          default = "/dev/null";
-        };
+  hasProjectDirs = options ? project && options.project ? directories;
+  hasProjectFiles = options ? project && options.project ? files;
 
-        data = mkOption {
-          type = str;
-          default =
-            if cfg.project != null
-            then cfg.project + "/.chips"
-            else ".chips";
-        };
+  jjWorkspaceDirs =
+    if wsCfg.allowJjWorkspaces && wsCfg.root != null
+    then
+      unique (
+        [
+          "${builtins.dirOf wsCfg.root}/.jj-workspaces"
+          "${wsCfg.root}/.jj-workspaces"
+        ]
+        ++ mapAttrsToList (
+          _: rel:
+            if rel == "." || rel == ""
+            then "${wsCfg.root}/.jj-workspaces"
+            else "${wsCfg.root}/${rel}/.jj-workspaces"
+        )
+        wsCfg.repositories
+      )
+    else [];
+in {
+  imports = [];
 
-        log = mkOption {
-          type = str;
-          default = "${cfg.data}/logs";
-        };
-
-        ensureExists = mkOption {
-          type = listOf str;
-          default = [];
-        };
+  options = with types; {
+    dir = {
+      project = mkOption {
+        type = nullOr str;
+        default = null;
+        description = "Absolute path to the project root directory, or null for bare shells.";
       };
 
-      workspace = {
-        root = mkOption {
-          type = nullOr str;
-          default = cfg.project;
-        };
+      data = mkOption {
+        type = str;
+        default =
+          if cfg.project != null
+          then "${cfg.project}/.chips"
+          else ".chips";
+        description = "Directory for mutable nix-chips runtime state, stamps, and backups.";
+      };
 
-        repositories = mkOption {
-          type = attrsOf str;
-          default = {};
-        };
-
-        allowJjWorkspaces = mkOption {
-          type = bool;
-          default = false;
-        };
+      log = mkOption {
+        type = str;
+        default = "${cfg.data}/logs";
+        description = "Directory for service and process logs.";
       };
     };
 
-    config = mkIf (cfg.project != null && cfg.project != "/dev/null") {
-      devShell.environment = [
-        "NIX_CHIPS_DIR_PROJECT=${cfg.project}"
-        "NIX_CHIPS_DIR_DATA=${cfg.data}"
+    workspace = {
+      root = mkOption {
+        type = nullOr str;
+        default = cfg.project;
+        description = "Root directory for multi-repository workspaces.";
+      };
+
+      repositories = mkOption {
+        type = attrsOf str;
+        default = {};
+        description = "Map of logical repository names to workspace-relative paths.";
+      };
+
+      allowJjWorkspaces = mkOption {
+        type = bool;
+        default = false;
+        description = "Automatically allow sibling .jj-workspaces directories in devShell.allowedProjectDirectories.";
+      };
+    };
+  };
+
+  config = mkMerge [
+    {
+      assertions = [
+        {
+          assertion = cfg.project != "/dev/null";
+          message = ''dir.project must not be "/dev/null"; use null (the default) when no project directory is set.'';
+        }
       ];
-      dir.ensureExists = [cfg.data];
-      devShell.shellHooks = mkBefore ''
-        mkdir -p ${lib.concatStringsSep " " (map lib.escapeShellArg cfg.ensureExists)}
-        echo '*' > ${lib.escapeShellArg "${cfg.data}/.gitignore"}
-      '';
-    };
-  }
+
+      devShell.allowedProjectDirectories = jjWorkspaceDirs;
+    }
+    (mkIf (cfg.project != null) (mkMerge [
+      {
+        devShell.env = {
+          NIX_CHIPS_DIR_PROJECT = cfg.project;
+          NIX_CHIPS_DIR_DATA = cfg.data;
+          NIX_CHIPS_DIR_LOG = cfg.log;
+        };
+      }
+      (optionalAttrs hasProjectDirs {
+        project.directories = {
+          "${cfg.data}" = {mode = "0755";};
+          "${cfg.log}" = {mode = "0755";};
+        };
+      })
+      (optionalAttrs hasProjectFiles {
+        project.files.".gitignore" = {
+          base = "data";
+          strategy = "copy";
+          text = "*\n";
+        };
+      })
+      (optionalAttrs (!hasProjectDirs || !hasProjectFiles) {
+        devShell.hooks.dir-init = {
+          phase = "dirs";
+          script =
+            optionalString (!hasProjectDirs) ''
+              ${pkgs.coreutils}/bin/mkdir -p -m 0755 ${lib.escapeShellArg cfg.data} ${lib.escapeShellArg cfg.log}
+            ''
+            + optionalString (!hasProjectFiles) ''
+              ${pkgs.coreutils}/bin/mkdir -p -m 0755 ${lib.escapeShellArg cfg.data}
+              printf '*\n' > ${lib.escapeShellArg "${cfg.data}/.gitignore"}
+            '';
+        };
+      })
+    ]))
+  ];
+}

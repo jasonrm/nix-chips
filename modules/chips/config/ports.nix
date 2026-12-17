@@ -4,7 +4,7 @@
   config,
   ...
 }: let
-  inherit (lib) mkOption mapAttrs types;
+  inherit (lib) concatLists concatMap concatMapStringsSep imap0 mapAttrs mapAttrsToList mkOption types;
 
   defaults = {
     supervisord = 9001;
@@ -32,25 +32,52 @@
     garageRpc = 3901;
     garageWeb = 3902;
     garageAdmin = 3903;
-    # rabbitmq_amqp = 2007;
-    # rabbitmq_mgmt = 2011;
-    # sphinx = 2012;
-    # sphinxQL = 2017;
-    # loki_http = 2013;
-    # loki_grpc = 2014;
-    # promtail = 2015;
-    # grafana = 2016;
-    # ngrok = 2009;
-    # webpack = 2020;
-    # supervisord = 2022;
-    # vite = 2021;
   };
 
-  mkPortOption = name: port:
+  mkPortOption = _: port:
     mkOption {
-      type = types.int;
+      type = types.port;
       default = port;
     };
+
+  allocList = mapAttrsToList (name: a: a // {inherit name;}) config.ports.allocations;
+  byPort = builtins.groupBy (a: toString a.port) allocList;
+  portConflicts = concatLists (
+    mapAttrsToList (
+      portStr: entries:
+        if builtins.length entries < 2
+        then []
+        else let
+          indexed = imap0 (idx: entry: entry // {inherit idx;}) entries;
+        in
+          concatLists (
+            map (
+              a:
+                concatMap (
+                  b:
+                    if
+                      a.idx
+                      < b.idx
+                      && (
+                        a.host
+                        == b.host
+                        || a.host == "0.0.0.0"
+                        || b.host == "0.0.0.0"
+                        || a.host == "::"
+                        || b.host == "::"
+                      )
+                    then [
+                      "Port ${portStr} conflict: '${a.name}' (${a.owner} on ${a.host}) vs '${b.name}' (${b.owner} on ${b.host})"
+                    ]
+                    else []
+                )
+                indexed
+            )
+            indexed
+          )
+    )
+    byPort
+  );
 in {
   options = {
     ports =
@@ -73,6 +100,11 @@ in {
   };
 
   config = {
-    # TODO: check for port collision
+    assertions = [
+      {
+        assertion = portConflicts == [];
+        message = "Port allocation conflicts detected:\n${concatMapStringsSep "\n" (c: "  - ${c}") portConflicts}";
+      }
+    ];
   };
 }

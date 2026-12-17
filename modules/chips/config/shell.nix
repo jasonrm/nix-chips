@@ -3,87 +3,375 @@
   lib,
   config,
   ...
-}:
-with lib; let
+}: let
+  inherit
+    (lib)
+    all
+    attrNames
+    concatLists
+    concatMap
+    concatMapStringsSep
+    concatStringsSep
+    escapeShellArg
+    escapeShellArgs
+    filter
+    filterAttrs
+    hasPrefix
+    listToAttrs
+    mapAttrsToList
+    mkEnableOption
+    mkOption
+    optional
+    optionalString
+    sort
+    types
+    unique
+    ;
+
   cfg = config.devShell;
-
-  # Note: If this dies with an error like `error: cannot coerce a list to a string`
-  # then you probably have an environemnt variable that isn't able to resolve due to a loop.
-  # For example, MYSQL_UNIX_PORT wasn't able to be set to `${config.services.mysql.settings.mysqld.socket}`
-  envFile = pkgs.writeText "chips.shell.env" (concatStringsSep "\n" cfg.environment);
-
   coreutils = "${pkgs.coreutils}/bin";
-  isPwdData = config.dir.project == null || config.dir.project == "/dev/null";
+
+  envKeyRegex = "^[A-Za-z_][A-Za-z0-9_]*$";
+  invalidEnvKeys = filter (k: builtins.match envKeyRegex k == null) (attrNames cfg.env);
+  emptyPathAdditions = filter (p: p == "") cfg.pathAdditions;
+
+  allHookNames = attrNames cfg.hooks;
+  unknownHookRefs = concatLists (
+    mapAttrsToList (
+      name: h:
+        map (ref: "hook '${name}' references unknown hook '${ref}' in after") (
+          filter (ref: !(builtins.elem ref allHookNames)) h.after
+        )
+        ++ map (ref: "hook '${name}' references unknown hook '${ref}' in before") (
+          filter (ref: !(builtins.elem ref allHookNames)) h.before
+        )
+    )
+    cfg.hooks
+  );
+
+  phaseOrder = ["dirs" "secrets" "files" "setup" "activate"];
+  nonActivatePhases = ["dirs" "secrets" "files" "setup"];
+  phaseIndex = {
+    dirs = 0;
+    secrets = 1;
+    files = 2;
+    setup = 3;
+    activate = 4;
+  };
+
+  phaseOrderViolations = concatLists (
+    mapAttrsToList (
+      name: h: let
+        myIdx = phaseIndex.${h.phase};
+      in
+        concatMap (
+          ref:
+            if builtins.elem ref allHookNames && phaseIndex.${cfg.hooks.${ref}.phase} > myIdx
+            then ["hook '${name}' (phase '${h.phase}') has after='${ref}' in later phase '${cfg.hooks.${ref}.phase}'"]
+            else []
+        )
+        h.after
+        ++ concatMap (
+          ref:
+            if builtins.elem ref allHookNames && phaseIndex.${cfg.hooks.${ref}.phase} < myIdx
+            then ["hook '${name}' (phase '${h.phase}') has before='${ref}' in earlier phase '${cfg.hooks.${ref}.phase}'"]
+            else []
+        )
+        h.before
+    )
+    cfg.hooks
+  );
+
+  topoSortPhase = ph: let
+    phaseHooks = filterAttrs (_: h: h.phase == ph) cfg.hooks;
+    nodes = sort builtins.lessThan (attrNames phaseHooks);
+    depsOf = listToAttrs (
+      map (n: {
+        name = n;
+        value = unique (
+          filter (d: builtins.elem d nodes) (
+            phaseHooks.${n}.after
+            ++ filter (m: builtins.elem n phaseHooks.${m}.before) nodes
+          )
+        );
+      })
+      nodes
+    );
+    step = sorted: remaining:
+      if remaining == []
+      then {
+        ok = true;
+        order = sorted;
+        cycle = [];
+      }
+      else let
+        ready = filter (n: all (d: builtins.elem d sorted) depsOf.${n}) remaining;
+      in
+        if ready == []
+        then {
+          ok = false;
+          order = sorted;
+          cycle = remaining;
+        }
+        else let
+          pick = builtins.head ready;
+        in
+          step (sorted ++ [pick]) (filter (n: n != pick) remaining);
+  in
+    step [] nodes;
+
+  topoByPhase = listToAttrs (
+    map (ph: {
+      name = ph;
+      value = topoSortPhase ph;
+    })
+    phaseOrder
+  );
+
+  orderedNonActivateHooks =
+    concatMap (
+      ph:
+        map (name: {
+          inherit name;
+          hook = cfg.hooks.${name};
+        }) (
+          if topoByPhase.${ph}.ok
+          then topoByPhase.${ph}.order
+          else []
+        )
+    )
+    nonActivatePhases;
+
+  orderedActivateHooks =
+    map (name: {
+      inherit name;
+      hook = cfg.hooks.${name};
+    }) (
+      if topoByPhase.activate.ok
+      then topoByPhase.activate.order
+      else []
+    );
+
+  renderPathAddition = p:
+    if hasPrefix "/" p
+    then escapeShellArg p
+    else if p == "."
+    then ''"$PWD"''
+    else ''"$PWD"/${escapeShellArg p}'';
+
+  envLines =
+    mapAttrsToList (k: v: "export ${k}=${escapeShellArg v}") cfg.env
+    ++ optional (cfg.pathAdditions != []) ''export PATH="$PATH":${concatStringsSep ":" (map renderPathAddition cfg.pathAdditions)}'';
+
+  envFile = pkgs.writeText "chips.shell.env" (concatStringsSep "\n" envLines);
+
+  allowedDirs = (optional (config.dir.project != null) config.dir.project) ++ cfg.allowedProjectDirectories;
+
+  checkProjectDirScript = pkgs.writeTextFile {
+    name = "chips-check-project-dir";
+    executable = true;
+    text = ''
+      #!${pkgs.bash}/bin/bash
+      set -euo pipefail
+      actual_dir=$(${coreutils}/realpath "$PWD")
+      in_project_dir=false
+      for expected_dir in ${escapeShellArgs allowedDirs}; do
+        expected_dir=$(${coreutils}/realpath -m "$expected_dir")
+        case "$actual_dir/" in
+          "$expected_dir"/*) in_project_dir=true ;;
+        esac
+      done
+      if [ "$in_project_dir" != true ]; then
+        echo "Your devShell configuration has the wrong project directory." >&2
+        echo "Expected: ${concatStringsSep ", " allowedDirs} (or a subdirectory)" >&2
+        echo "Actual:   $actual_dir" >&2
+        exit 1
+      fi
+    '';
+  };
+
+  isPwdData = config.dir.project == null;
   dataDirInit =
     if isPwdData
     then ''__chips_data_dir="$PWD/.chips"''
     else ''__chips_data_dir=${escapeShellArg config.dir.data}'';
 
-  # Any config change that affects the setup hooks (secrets, symlink targets,
-  # generated files, ...) changes the store paths embedded in them, and
-  # therefore this hash.
-  hooksHash = builtins.hashString "sha256" cfg.shellHooks;
+  sanitizeHookName = builtins.replaceStrings ["/" " " ":" "*" "?" "[" "]" "\\" "\"" "'" "$"] ["_" "_" "_" "_" "_" "_" "_" "_" "_" "_" "_"];
 
-  # A generation is one fresh nix-direnv evaluation. nix-direnv deletes and
-  # recreates its profile rc on every renewal (`direnv reload`, or flake.nix /
-  # flake.lock newer than the cache) but only touches the existing file on
-  # cached entries, so the rc's birth time identifies the generation this
-  # script belongs to. Setup hooks run once per generation per entry directory
-  # (hooks write $PWD-relative outputs such as Taskfile.yml), and a cached
-  # shell that is older than a generation already applied elsewhere is refused
-  # so it cannot overwrite newer files. Concurrent activations are serialized
-  # across the complete check/run/stamp transaction. Without a profile rc (nix
-  # develop, stock direnv) every activation is its own generation and hooks run
-  # once they acquire the lock.
-  setupGate = ''
-    ${dataDirInit}
-    __chips_hash=${hooksHash}
-    __chips_rc=""
+  hooksHash = builtins.hashString "sha256" (
+    builtins.toJSON (
+      map (item: {
+        inherit (item) name;
+        inherit (item.hook) phase after before onError script;
+        when =
+          if builtins.isAttrs item.hook.when
+          then {watchFiles = sort builtins.lessThan item.hook.when.watchFiles;}
+          else item.hook.when;
+      })
+      orderedNonActivateHooks
+    )
+  );
 
-    # The generation markers are a cache, not a mutex: two activations can
-    # otherwise both observe a stale marker and concurrently modify the same
-    # project files. Keep the descriptor open until setup has been stamped;
-    # flock releases it automatically if an activation exits or is killed.
-    ${coreutils}/mkdir -p "$__chips_data_dir"
-    exec {__chips_lock_fd}>"$__chips_data_dir/.dev-shell.lock"
-    ${pkgs.flock}/bin/flock -x "$__chips_lock_fd"
-    # nix-direnv evals the profile rc inside _nix_import_env, where profile_rc
-    # is a local variable; fall back to the newest rc in the layout dir.
-    if [ -f "''${profile_rc:-}" ]; then
-      __chips_rc=$profile_rc
-    elif declare -F direnv_layout_dir >/dev/null 2>&1; then
-      for __chips_f in "$(direnv_layout_dir)"/*.rc; do
-        if [ -f "$__chips_f" ]; then
-          if [ -z "$__chips_rc" ] || [ "$__chips_f" -nt "$__chips_rc" ]; then
-            __chips_rc=$__chips_f
+  renderHookExecution = {
+    name,
+    hook,
+  }: let
+    safeName = sanitizeHookName name;
+    hookScript = pkgs.writeText "chips-hook-${safeName}" ''
+      set -euo pipefail
+      ${hook.script}
+    '';
+    runSubshell = ''
+      __chips_hook_rc=0
+      set +e
+      (
+        source ${hookScript}
+      )
+      __chips_hook_rc=$?
+      set -e
+    '';
+    onFailure = isGeneration: ''
+      if [ "$__chips_hook_rc" -ne 0 ]; then
+        ${optionalString isGeneration "__chips_gen_failed=1"}
+        ${
+        if hook.onError == "warn"
+        then ''
+          echo ${escapeShellArg "nix-chips: warning: hook '${name}' failed with exit code "}"$__chips_hook_rc" >&2
+        ''
+        else ''
+          echo ${escapeShellArg "nix-chips: error: hook '${name}' failed with exit code "}"$__chips_hook_rc" >&2
+          exit "$__chips_hook_rc"
+        ''
+      }
+      fi
+    '';
+  in
+    if hook.when == "always"
+    then ''
+      # Hook: ${name} (phase=${hook.phase}, when=always, onError=${hook.onError})
+      ${runSubshell}
+      ${onFailure false}
+    ''
+    else if hook.when == "generation"
+    then ''
+      # Hook: ${name} (phase=${hook.phase}, when=generation, onError=${hook.onError})
+      if [ "$__chips_gen_needed" -eq 1 ]; then
+        __chips_hook_stamp="$__chips_dir_stamp."${escapeShellArg safeName}
+        __chips_hook_run=1
+        if [ -f "$__chips_data_dir/.dev-shell.gen" ]; then
+          __chips_read_stamp "$__chips_hook_stamp"
+          if [ "$__chips_stamp_gen" = "$__chips_gen" ] && [ "$__chips_stamp_hash" = "$__chips_hash" ]; then
+            __chips_hook_run=0
           fi
         fi
-      done
-      unset __chips_f
-    fi
-
-    __chips_read_stamp() {
-      __chips_stamp_gen=0
-      __chips_stamp_hash=""
-      if [ -f "$1" ]; then
-        read -r __chips_stamp_gen __chips_stamp_hash _ < "$1" || true
+        if [ "$__chips_hook_run" -eq 1 ]; then
+          ${runSubshell}
+          if [ "$__chips_hook_rc" -eq 0 ]; then
+            ${coreutils}/mkdir -p "$__chips_data_dir/.dev-shell.gen.d"
+            printf '%s %s\n' "$__chips_gen" "$__chips_hash" > "$__chips_hook_stamp"
+          fi
+          ${onFailure true}
+        fi
       fi
-      case "$__chips_stamp_gen" in
-        "" | *[!0-9]*) __chips_stamp_gen=0 ;;
-      esac
-    }
+    ''
+    else let
+      sortedWatchFiles = sort builtins.lessThan hook.when.watchFiles;
+    in ''
+      # Hook: ${name} (phase=${hook.phase}, when=watchFiles, onError=${hook.onError})
+      __chips_fp=$(__chips_watch_fp ${escapeShellArgs sortedWatchFiles})
+      __chips_watch_file="$__chips_data_dir/.dev-shell.watch."${escapeShellArg safeName}
+      __chips_prev_fp=""
+      if [ -f "$__chips_watch_file" ]; then
+        IFS= read -r __chips_prev_fp < "$__chips_watch_file" || true
+      fi
+      if [ "$__chips_prev_fp" != "$__chips_fp" ]; then
+        ${runSubshell}
+        if [ "$__chips_hook_rc" -eq 0 ]; then
+          printf '%s\n' "$__chips_fp" > "$__chips_watch_file"
+        fi
+        ${onFailure false}
+      fi
+    '';
 
-    __chips_when() {
-      ${coreutils}/date -d "@$(($1 / 1000000000))" '+%F %T'
-    }
+  devShellSetup = pkgs.writeTextFile {
+    name = "dev-shell-setup";
+    destination = "/bin/dev-shell-setup";
+    executable = true;
+    text = ''
+      #!${pkgs.bash}/bin/bash
+      set -euo pipefail
 
-    __chips_setup_needed() {
+      ${dataDirInit}
+      __chips_hash=${escapeShellArg hooksHash}
+      __chips_rc=""
+
+      ${coreutils}/mkdir -p "$__chips_data_dir"
+      ${optionalString isPwdData ''
+        if [ ! -e "$__chips_data_dir/.gitignore" ]; then
+          printf '*\n' > "$__chips_data_dir/.gitignore"
+        fi
+      ''}
+
+      exec {__chips_lock_fd}>"$__chips_data_dir/.dev-shell.lock"
+      ${pkgs.flock}/bin/flock -x "$__chips_lock_fd"
+      trap '${pkgs.flock}/bin/flock -u "$__chips_lock_fd" || true; exec {__chips_lock_fd}>&-' EXIT
+
+      if [ -n "''${CHIPS_PROFILE_RC:-}" ] && [ -f "$CHIPS_PROFILE_RC" ]; then
+        __chips_rc="$CHIPS_PROFILE_RC"
+      elif [ -n "''${CHIPS_DIRENV_LAYOUT_DIR:-}" ] && [ -d "$CHIPS_DIRENV_LAYOUT_DIR" ]; then
+        for __chips_f in "$CHIPS_DIRENV_LAYOUT_DIR"/*.rc; do
+          if [ -f "$__chips_f" ]; then
+            if [ -z "$__chips_rc" ] || [ "$__chips_f" -nt "$__chips_rc" ]; then
+              __chips_rc="$__chips_f"
+            fi
+          fi
+        done
+        unset __chips_f
+      fi
+
+      __chips_read_stamp() {
+        __chips_stamp_gen=0
+        __chips_stamp_hash=""
+        if [ -f "$1" ]; then
+          read -r __chips_stamp_gen __chips_stamp_hash _ < "$1" || true
+        fi
+        case "$__chips_stamp_gen" in
+          "" | *[!0-9]*) __chips_stamp_gen=0 ;;
+        esac
+      }
+
+      __chips_when() {
+        ${coreutils}/date -d "@$(($1 / 1000000000))" '+%F %T'
+      }
+
+      __chips_watch_fp() {
+        {
+          printf 'gen=%s\0hooks=%s\0' "''${__chips_rc:+''${__chips_gen}}" "$__chips_hash"
+          local wf mtime size sha
+          for wf in "$@"; do
+            if [ -L "$wf" ] && [ ! -e "$wf" ]; then
+              printf 'file=%s\0dangling\0' "$wf"
+            elif [ -e "$wf" ]; then
+              if [ -d "$wf" ]; then
+                mtime=$(${coreutils}/stat -c '%.9Y' "$wf" 2>/dev/null || echo "0")
+                printf 'file=%s\0dir:%s\0' "$wf" "$mtime"
+              else
+                mtime=$(${coreutils}/stat -c '%.9Y' "$wf" 2>/dev/null || echo "0")
+                size=$(${coreutils}/stat -c '%s' "$wf" 2>/dev/null || echo "0")
+                sha=$(${coreutils}/sha256sum "$wf" 2>/dev/null | ${coreutils}/cut -d' ' -f1 || echo "err")
+                printf 'file=%s\0%s:%s:%s\0' "$wf" "$mtime" "$size" "$sha"
+              fi
+            else
+              printf 'file=%s\0missing\0' "$wf"
+            fi
+          done
+        } | ${coreutils}/sha256sum | ${coreutils}/cut -d' ' -f1
+      }
+
       __chips_gen=""
       if [ -n "$__chips_rc" ]; then
         read -r __chips_birth __chips_gen __chips_mtime \
           < <(${coreutils}/stat -c '%W %.9W %.9Y' "$__chips_rc") || true
-        # Filesystems without birth times report 0 (or "-"); mtime still
-        # orders generations, it just re-runs hooks on cached entries.
         case "''${__chips_birth:-}" in
           "" | 0 | -) __chips_gen=''${__chips_mtime:-} ;;
         esac
@@ -94,87 +382,101 @@ with lib; let
       esac
 
       __chips_dir_stamp="$__chips_data_dir/.dev-shell.gen.d/$(printf %s "$PWD" | ${coreutils}/sha256sum | ${coreutils}/cut -c1-16)"
-      __chips_read_stamp "$__chips_dir_stamp"
-      if [ "$__chips_stamp_gen" = "$__chips_gen" ] && [ "$__chips_stamp_hash" = "$__chips_hash" ]; then
-        # This generation already ran from this directory.
-        return 1
-      fi
-
       __chips_read_stamp "$__chips_data_dir/.dev-shell.gen"
       if [ "$__chips_stamp_gen" -gt "$(${coreutils}/date +%s%N)" ]; then
-        # A marker from the future can only come from a clock jump; ignore it.
         __chips_stamp_gen=0
       fi
       __chips_shared_gen=$__chips_stamp_gen
-      # Identical hooks are harmless to re-run (they only refresh this
-      # directory's outputs), so only refuse when the hooks actually differ.
+
+      __chips_gen_needed=0
+      __chips_gen_failed=0
       if [ "$__chips_shared_gen" -gt "$__chips_gen" ] && [ "$__chips_stamp_hash" != "$__chips_hash" ]; then
         echo "nix-chips: setup hooks skipped: this cached devShell ($(__chips_when "$__chips_gen")) is older than the one applied at $(__chips_when "$__chips_shared_gen"); run 'direnv reload' here" >&2
-        return 1
+      else
+        if [ ! -f "$__chips_data_dir/.dev-shell.gen" ]; then
+          __chips_gen_needed=1
+        else
+          __chips_read_stamp "$__chips_dir_stamp"
+          if [ "$__chips_stamp_gen" != "$__chips_gen" ] || [ "$__chips_stamp_hash" != "$__chips_hash" ]; then
+            __chips_gen_needed=1
+          fi
+        fi
       fi
-      return 0
-    }
 
-    __chips_stamp_generation() {
-      ${coreutils}/mkdir -p "$__chips_data_dir/.dev-shell.gen.d"
-      ${optionalString isPwdData ''printf '*\n' > "$__chips_data_dir/.gitignore"''}
-      printf '%s %s\n' "$__chips_gen" "$__chips_hash" > "$__chips_dir_stamp"
-      if [ "$__chips_gen" -ge "$__chips_shared_gen" ]; then
-        printf '%s %s\n' "$__chips_gen" "$__chips_hash" > "$__chips_data_dir/.dev-shell.gen"
+      ${concatMapStringsSep "\n" renderHookExecution orderedNonActivateHooks}
+
+      if [ "$__chips_gen_needed" -eq 1 ] && [ "$__chips_gen_failed" -eq 0 ]; then
+        ${coreutils}/mkdir -p "$__chips_data_dir/.dev-shell.gen.d"
+        printf '%s %s\n' "$__chips_gen" "$__chips_hash" > "$__chips_dir_stamp"
+        if [ "$__chips_gen" -ge "$__chips_shared_gen" ]; then
+          printf '%s %s\n' "$__chips_gen" "$__chips_hash" > "$__chips_data_dir/.dev-shell.gen"
+        fi
       fi
-    }
+    '';
+  };
 
-    if __chips_setup_needed; then
-      ${cfg.shellHooks}
-      __chips_stamp_generation
-    fi
-    ${pkgs.flock}/bin/flock -u "$__chips_lock_fd"
-    exec {__chips_lock_fd}>&-
-    unset __chips_lock_fd
-    unset -f __chips_read_stamp __chips_when __chips_setup_needed __chips_stamp_generation
-  '';
-
-  shellHook = pkgs.writeShellScriptBin "dev-shell.init.sh" ''
-    set -o errexit
-    set -o nounset
-    set -o pipefail
-
-    if [ "${boolToString cfg.requireProjectDirectory}" == "true" ]; then
-      ACTUAL_PROJECT_DIR=$(realpath "$PWD")
-      IN_PROJECT_DIR=false
-      # -m: an allowed directory need not exist yet.
-      for EXPECTED_PROJECT_DIR in ${escapeShellArgs ((optional (config.dir.project != null) config.dir.project) ++ cfg.allowedProjectDirectories)}; do
-        EXPECTED_PROJECT_DIR=$(${coreutils}/realpath -m "$EXPECTED_PROJECT_DIR")
-        case "$ACTUAL_PROJECT_DIR/" in
-          "$EXPECTED_PROJECT_DIR"/*) IN_PROJECT_DIR=true ;;
-        esac
-      done
-      if [ "$IN_PROJECT_DIR" != true ]; then
-        echo "Your devShell configuration has the wrong project directory."
-        echo "Expected: ${concatStringsSep ", " ((optional (config.dir.project != null) config.dir.project) ++ cfg.allowedProjectDirectories)} (or a subdirectory)"
-        echo "Actual:   $ACTUAL_PROJECT_DIR"
+  renderActivateHook = {
+    name,
+    hook,
+  }:
+    if hook.onError == "warn"
+    then ''
+      if ! {
+      ${hook.script}
+      }; then
+        echo ${escapeShellArg "nix-chips: warning: activate hook '${name}' failed"} >&2
+      fi
+    ''
+    else ''
+      if ! {
+      ${hook.script}
+      }; then
+        echo ${escapeShellArg "nix-chips: error: activate hook '${name}' failed"} >&2
         return 1 2>/dev/null || exit 1
       fi
-    fi
+    '';
 
-    ${setupGate}
-
-    # Activation hooks populate the current process environment on every
-    # activation. They run after the setup hooks so files those just produced
-    # (decrypted env files, ...) are available on the first activation too.
-    ${cfg.activationHooks}
-  '';
+  activateFile = pkgs.writeText "chips.shell.activate.sh" (
+    concatMapStringsSep "\n" renderActivateHook orderedActivateHooks
+  );
 in {
-  imports = [
-    (mkRemovedOptionModule ["devShell" "generationId"] ''
-      Setup hooks are now gated on the nix-direnv cache generation instead of
-      a flake timestamp; see the devShell.shellHooks description and README.
-    '')
-  ];
-
-  options = with lib.types; {
+  options = with types; {
     devShell = {
-      enable = mkEnableOption "Enable Developer Shell";
+      contents = mkOption {
+        type = listOf package;
+        default = [];
+        description = "Runtime packages added to the development shell (buildInputs).";
+      };
+
+      nativeBuildInputs = mkOption {
+        type = listOf package;
+        default = [];
+        description = "Native build tools added to the development shell.";
+      };
+
+      pkgs = mkOption {
+        type = attrs;
+        default = pkgs;
+        description = "Package set used to construct the development shell.";
+      };
+
+      stdenv = mkOption {
+        type = package;
+        default = cfg.pkgs.stdenv;
+        description = "Stdenv used for pkgs.mkShell.";
+      };
+
+      env = mkOption {
+        type = attrsOf str;
+        default = {};
+        description = "Environment variables exported in the development shell (shell-escaped).";
+      };
+
+      pathAdditions = mkOption {
+        type = listOf str;
+        default = [];
+        description = "Absolute or project-relative directories appended to PATH after env exports.";
+      };
 
       requireProjectDirectory = mkEnableOption "Require the project directory to be set";
 
@@ -183,30 +485,8 @@ in {
         default = [];
         description = ''
           Further directories, besides dir.project, where requireProjectDirectory
-          lets the shell start, along with their subdirectories: for example the
-          root that holds a project's out-of-tree workspaces. Setup hooks write
-          $PWD-relative files such as Taskfile.yml there too.
+          lets the shell start, along with their subdirectories.
         '';
-      };
-
-      environment = mkOption {
-        type = listOf str;
-        default = [];
-      };
-
-      envFiles = mkOption {
-        type = listOf path;
-        default = [];
-      };
-
-      env = mkOption {
-        type = attrsOf str;
-        default = {};
-      };
-
-      pathAdditions = mkOption {
-        type = listOf str;
-        default = [];
       };
 
       hooks = mkOption {
@@ -243,87 +523,64 @@ in {
           };
         });
         default = {};
-      };
-
-      stdenv = mkOption {
-        type = package;
-        default = cfg.pkgs.stdenv;
-      };
-
-      pkgs = mkOption {
-        type = attrs;
-        default = pkgs;
-      };
-
-      shellHooks = mkOption {
-        type = lines;
-        default = "";
-        description = ''
-          Setup hooks that write project state: symlinked generated configs
-          (Taskfile.yml, lefthook.yml, ...), decrypted secrets, mutable files.
-
-          Under nix-direnv these run once per cache generation per entry
-          directory. Concurrent setup runs sharing dir.data are serialized.
-          A generation is one fresh evaluation of the flake, which
-          happens on `direnv reload` or when flake.nix / flake.lock is newer
-          than the cache; merely entering the directory or opening a new
-          terminal never re-runs them. `direnv reload` therefore re-applies the
-          configuration and recreates deleted generated files. A cached shell
-          that is older than a generation already applied from another
-          directory (for example a sibling checkout sharing this flake) skips
-          the hooks with a warning until it is reloaded. Under `nix develop`
-          the hooks run on every entry.
-
-          Markers live at <dir.data>/.dev-shell.gen (newest generation applied)
-          and <dir.data>/.dev-shell.gen.d/ (per entry directory), or under
-          $PWD/.chips when dir.project is unset. Delete .dev-shell.gen to reset.
-        '';
-      };
-
-      activationHooks = mkOption {
-        type = lines;
-        default = "";
-        description = ''
-          Hooks that run on every devShell activation, after the setup hooks
-          whether or not those ran. Use this for anything that only exports
-          environment (for example loading decrypted env files); it must not
-          write project files.
-        '';
-      };
-
-      directories = mkOption {
-        type = listOf str;
-        default = [];
-      };
-
-      nativeBuildInputs = mkOption {
-        type = listOf package;
-        default = [];
-      };
-
-      contents = mkOption {
-        type = listOf package;
-        default = [];
+        description = "Structured lifecycle hooks executed in deterministic phase and dependency order.";
       };
 
       output = mkOption {
         readOnly = true;
         type = package;
+        description = "The resulting mkShell derivation.";
       };
     };
   };
 
   config = {
-    devShell.output = pkgs.mkShell.override {inherit (cfg) stdenv;} {
+    assertions =
+      [
+        {
+          assertion = invalidEnvKeys == [];
+          message = "devShell.env contains invalid shell variable name(s): ${concatStringsSep ", " invalidEnvKeys}";
+        }
+        {
+          assertion = emptyPathAdditions == [];
+          message = "devShell.pathAdditions must not contain empty strings.";
+        }
+        {
+          assertion = unknownHookRefs == [];
+          message = "devShell.hooks dependency errors:\n${concatMapStringsSep "\n" (m: "  - ${m}") unknownHookRefs}";
+        }
+        {
+          assertion = phaseOrderViolations == [];
+          message = "devShell.hooks cross-phase dependency errors:\n${concatMapStringsSep "\n" (m: "  - ${m}") phaseOrderViolations}";
+        }
+      ]
+      ++ map (ph: {
+        assertion = topoByPhase.${ph}.ok;
+        message = "devShell.hooks dependency cycle detected in phase '${ph}' involving: ${concatStringsSep ", " topoByPhase.${ph}.cycle}";
+      })
+      phaseOrder;
+
+    devShell.output = cfg.pkgs.mkShell.override {inherit (cfg) stdenv;} {
       nativeBuildInputs = cfg.nativeBuildInputs;
       buildInputs = cfg.contents;
 
-      shellHook = ''
-        set -o allexport
-        source ${envFile}
-        set +o allexport
-        source ${shellHook}/bin/dev-shell.init.sh
-      '';
+      shellHook =
+        optionalString (envLines != []) ''
+          source ${envFile}
+        ''
+        + optionalString cfg.requireProjectDirectory ''
+          if ! ${checkProjectDirScript}; then
+            return 1 2>/dev/null || exit 1
+          fi
+        ''
+        + optionalString (orderedNonActivateHooks != []) ''
+          if ! CHIPS_PROFILE_RC="''${profile_rc:-}" CHIPS_DIRENV_LAYOUT_DIR="$(declare -F direnv_layout_dir >/dev/null 2>&1 && direnv_layout_dir || true)" ${devShellSetup}/bin/dev-shell-setup; then
+            return 1 2>/dev/null || exit 1
+          fi
+        ''
+        + optionalString (orderedActivateHooks != []) ''
+          source ${activateFile}
+        '';
     };
   };
 }
