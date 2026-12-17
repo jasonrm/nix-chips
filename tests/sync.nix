@@ -9,7 +9,7 @@
   chipsSync = pkgs.callPackage ../sync {};
 
   evalWithSync = extraModule: let
-    pkgsWithSync = pkgs.extend (_: _: {chips-sync = chipsSync;});
+    pkgsWithSync = pkgs // {chips-sync = chipsSync;};
     raw = lib.evalModules {
       specialArgs = {
         pkgs = pkgsWithSync;

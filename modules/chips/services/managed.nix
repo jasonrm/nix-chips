@@ -29,6 +29,7 @@
     zipAttrs
     ;
 
+  topConfig = config;
   cfg = config.services.managed;
   enabledServices = filterAttrs (_: svc: svc.enable) cfg;
   supervisedServices = filterAttrs (_: svc: svc.command != null) enabledServices;
@@ -232,7 +233,9 @@ in {
         };
         autostart = mkOption {
           type = bool;
-          default = config.profiles == [];
+          default =
+            !(builtins.any (members: builtins.elem name members) (attrValues topConfig.project.profiles))
+            && config.profiles == [];
         };
         routes = mkOption {
           type = listOf (submodule {

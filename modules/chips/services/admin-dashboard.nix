@@ -16,10 +16,7 @@
   cfg = config.project.admin;
   victoriaCfg = config.services.victorialogs;
 
-  chipsSync =
-    if pkgs ? chips-sync
-    then "${pkgs.chips-sync}/bin/chips-sync"
-    else "chips-sync";
+  chipsSync = "${pkgs.chips-sync or (pkgs.callPackage ../../../sync {})}/bin/chips-sync";
 
   victorialogsUrl =
     if !victoriaCfg.enable

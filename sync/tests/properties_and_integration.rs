@@ -36,6 +36,38 @@ fn file_ident_strategy() -> impl Strategy<Value = String> {
     "[a-z][a-z0-9_-]{0,10}"
 }
 
+fn copy_entry(name: &str, targets: &[&str], src: &Path) -> FileEntry {
+    FileEntry {
+        name: name.to_string(),
+        base: BaseRoot::Project,
+        targets: targets.iter().map(|s| s.to_string()).collect(),
+        strategy: FileStrategy::Copy,
+        format: Format::Raw,
+        source_path: Some(src.to_string_lossy().to_string()),
+        patch: None,
+        mode: None,
+        backup: BackupPolicy::None,
+        git_ignore: false,
+        on_error: OnError::Fail,
+    }
+}
+
+fn dir_sync_entry(name: &str, src: &Path) -> FileEntry {
+    FileEntry {
+        name: name.to_string(),
+        base: BaseRoot::Project,
+        targets: vec![".".to_string()],
+        strategy: FileStrategy::DirSync,
+        format: Format::Raw,
+        source_path: Some(src.to_string_lossy().to_string()),
+        patch: None,
+        mode: None,
+        backup: BackupPolicy::None,
+        git_ignore: false,
+        on_error: OnError::Fail,
+    }
+}
+
 proptest! {
     #[test]
     fn prop_jsonc_strips_comments_and_trailing_commas_preserving_strings(
@@ -145,7 +177,6 @@ proptest! {
         let meta1 = fs::metadata(&dest_path).unwrap();
         prop_assert_eq!(meta1.mode() & 0o777, 0o600);
 
-        // Second run must be a no-op preserving inode and mtime.
         env::compose_manifest(&manifest).unwrap();
         let meta2 = fs::metadata(&dest_path).unwrap();
         prop_assert_eq!(meta1.ino(), meta2.ino());
@@ -176,15 +207,12 @@ proptest! {
             expected[i] = u8::from_str_radix(&digest_hex[i * 2..i * 2 + 2], 16).unwrap();
         }
 
-        // Symlink MUST never be deleted even though target matches SHA-256.
         prop_assert_eq!(retire::retire_one(&link_path, &expected), RetireOutcome::RetainedMismatch);
         prop_assert!(fs::symlink_metadata(&link_path).is_ok());
 
-        // Modified regular file MUST be retained.
         prop_assert_eq!(retire::retire_one(&modified_path, &expected), RetireOutcome::RetainedMismatch);
         prop_assert!(modified_path.exists());
 
-        // Exact regular file MUST be removed.
         prop_assert_eq!(retire::retire_one(&exact_path, &expected), RetireOutcome::Removed);
         prop_assert!(!exact_path.exists());
     }
@@ -204,55 +232,31 @@ proptest! {
         fs::create_dir_all(&outside_dir).unwrap();
         fs::create_dir_all(&protected_dir).unwrap();
 
-        // Symlink inside project pointing outside project_dir
         symlink(&outside_dir, project_dir.join(&sub_name)).unwrap();
 
         let src_file = tmp.path().join("src.txt");
         fs::write(&src_file, b"payload\n").unwrap();
 
-        // 1) Escape via symlinked parent inside project
         let escape_manifest = FilesManifest {
             project_dir: Some(project_dir.to_string_lossy().to_string()),
             data_dir: data_dir.to_string_lossy().to_string(),
             protected_roots: vec![protected_dir.to_string_lossy().to_string()],
             entries: vec![FileEntry {
-                name: format!("{}/{}.txt", sub_name, evil_name),
-                base: BaseRoot::Project,
-                targets: vec![".".to_string()],
-                strategy: FileStrategy::Copy,
-                format: Format::Raw,
-                source_path: Some(src_file.to_string_lossy().to_string()),
-                patch: None,
-                mode: None,
                 backup: BackupPolicy::DataDir,
-                git_ignore: false,
-                on_error: OnError::Fail,
+                ..copy_entry(&format!("{}/{}.txt", sub_name, evil_name), &["."], &src_file)
             }],
         };
         let evil_out_exists = outside_dir.join(format!("{}.txt", evil_name)).exists();
         prop_assert!(files::run_manifest(&escape_manifest).is_err());
         prop_assert!(!evil_out_exists);
 
-        // 2) Protected root via symlink inside project pointing to protected_dir
         let link_to_prot = format!("prot_{}", sub_name);
         symlink(&protected_dir, project_dir.join(&link_to_prot)).unwrap();
         let prot_manifest = FilesManifest {
             project_dir: Some(project_dir.to_string_lossy().to_string()),
             data_dir: data_dir.to_string_lossy().to_string(),
             protected_roots: vec![protected_dir.to_string_lossy().to_string()],
-            entries: vec![FileEntry {
-                name: format!("{}/settings.json", link_to_prot),
-                base: BaseRoot::Project,
-                targets: vec![".".to_string()],
-                strategy: FileStrategy::Copy,
-                format: Format::Raw,
-                source_path: Some(src_file.to_string_lossy().to_string()),
-                patch: None,
-                mode: None,
-                backup: BackupPolicy::None,
-                git_ignore: false,
-                on_error: OnError::Fail,
-            }],
+            entries: vec![copy_entry(&format!("{}/settings.json", link_to_prot), &["."], &src_file)],
         };
         prop_assert!(files::run_manifest(&prot_manifest).is_err());
         prop_assert!(!protected_dir.join("settings.json").exists());
@@ -282,7 +286,6 @@ proptest! {
         for (idx, name) in names_vec.iter().enumerate() {
             let backing = store_backing.join(format!("{}.md", name));
             fs::write(&backing, format!("skill {}\n", name)).unwrap();
-            // Source uses symlinks to emulate Nix linkFarm store tree
             symlink(&backing, src_v1.join(format!("{}.md", name))).unwrap();
             if *keep_mask.get(idx).unwrap_or(&false) {
                 symlink(&backing, src_v2.join(format!("{}.md", name))).unwrap();
@@ -295,29 +298,15 @@ proptest! {
                 project_dir: Some(project_dir.to_string_lossy().to_string()),
                 data_dir: data_dir.to_string_lossy().to_string(),
                 protected_roots: vec![],
-                entries: vec![FileEntry {
-                    name: ".agents/skills".to_string(),
-                    base: BaseRoot::Project,
-                    targets: vec![".".to_string()],
-                    strategy: FileStrategy::DirSync,
-                    format: Format::Raw,
-                    source_path: Some(src.to_string_lossy().to_string()),
-                    patch: None,
-                    mode: None,
-                    backup: BackupPolicy::None,
-                    git_ignore: false,
-                    on_error: OnError::Fail,
-                }],
+                entries: vec![dir_sync_entry(".agents/skills", src)],
             })
         };
 
         run_dir_sync(&src_v1).unwrap();
 
-        // User adds a custom file inside .agents/skills
         let user_path = project_dir.join(".agents/skills").join(format!("{}.md", user_file));
         fs::write(&user_path, b"user custom skill\n").unwrap();
 
-        // All materialized files must be regular writable files, never symlinks
         for name in &names_vec {
             let p = project_dir.join(".agents/skills").join(format!("{}.md", name));
             let meta = fs::symlink_metadata(&p).unwrap();
@@ -325,7 +314,6 @@ proptest! {
             prop_assert!(!meta.file_type().is_symlink());
         }
 
-        // Sync v2 (pruning deleted items)
         run_dir_sync(&src_v2).unwrap();
 
         prop_assert!(user_path.exists());
@@ -363,7 +351,6 @@ fn test_jsonc_root_array_merge_and_rfc6902_patch() {
     fs::create_dir_all(&project_dir).unwrap();
     fs::create_dir_all(&data_dir).unwrap();
 
-    // Existing .zed/tasks.json with JSONC comments & trailing comma
     let zed_dir = project_dir.join(".zed");
     fs::create_dir_all(&zed_dir).unwrap();
     fs::write(
@@ -373,7 +360,11 @@ fn test_jsonc_root_array_merge_and_rfc6902_patch() {
     .unwrap();
 
     let src_tasks = tmp.path().join("tasks.json");
-    fs::write(&src_tasks, "[{\"label\": \"build\", \"command\": \"cargo build\"}]\n").unwrap();
+    fs::write(
+        &src_tasks,
+        "[{\"label\": \"build\", \"command\": \"cargo build\"}]\n",
+    )
+    .unwrap();
 
     let mcp_path = project_dir.join(".claude.json");
     fs::write(&mcp_path, "{\"existing\": true, \"items\": [1, 2]}\n").unwrap();
@@ -425,7 +416,10 @@ fn test_jsonc_root_array_merge_and_rfc6902_patch() {
 
     let mcp_val: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&mcp_path).unwrap()).unwrap();
-    assert_eq!(mcp_val, json!({"existing": true, "items": [1, 99], "added": "ok"}));
+    assert_eq!(
+        mcp_val,
+        json!({"existing": true, "items": [1, 99], "added": "ok"})
+    );
     assert_eq!(fs::metadata(&mcp_path).unwrap().mode() & 0o777, 0o600);
 }
 
@@ -450,17 +444,8 @@ fn test_copy_replaces_readonly_store_symlink_even_when_bytes_match() {
         data_dir: data_dir.to_string_lossy().to_string(),
         protected_roots: vec![],
         entries: vec![FileEntry {
-            name: "config.txt".to_string(),
-            base: BaseRoot::Project,
-            targets: vec![".".to_string()],
-            strategy: FileStrategy::Copy,
-            format: Format::Raw,
-            source_path: Some(store_src.to_string_lossy().to_string()),
-            patch: None,
-            mode: None,
             backup: BackupPolicy::DataDir,
-            git_ignore: false,
-            on_error: OnError::Fail,
+            ..copy_entry("config.txt", &["."], &store_src)
         }],
     })
     .unwrap();
@@ -520,7 +505,6 @@ fn test_dirs_and_shims_lifecycle() {
     assert_eq!(fs::read_link(bin_dir.join("a")).unwrap(), tool_a);
     assert_eq!(fs::read_link(bin_dir.join("b")).unwrap(), tool_b);
 
-    // Update manifest removing `b`, keeping `a`, ensuring `user-script` untouched.
     shims::run_manifest(&ShimsManifest {
         bin_dir: bin_dir.to_string_lossy().to_string(),
         shims: vec![ShimEntry {
@@ -542,8 +526,6 @@ fn test_env_check_optional_groups_and_collisions() {
     let app_env = tmp.path().join("app.env");
     let extra_env = tmp.path().join("extra.env");
 
-    // STRIPE_KEY present without STRIPE_SECRET -> partial optional group warning
-    // OPT_A and OPT_B both absent -> suppressed
     fs::write(&app_env, "DB_PASS=secret\nSTRIPE_KEY=pk_123\n").unwrap();
     fs::write(&extra_env, "DB_PASS=conflict\n").unwrap();
 
@@ -578,7 +560,6 @@ fn test_idea_workspace_updates_rust_and_php_and_noop_if_missing() {
     let ws = tmp.path().join(".idea/workspace.xml");
     let php_xml = tmp.path().join(".idea/php.xml");
 
-    // Missing workspace.xml -> no-op
     idea_workspace::run_manifest(&IdeaWorkspaceManifest {
         workspace_file: ws.to_string_lossy().to_string(),
         php_file: None,
@@ -681,5 +662,249 @@ fn test_serve_static_containment_and_fallback() {
     assert_eq!(
         serve_static::resolve_request_file(&canon_root, "/leak.txt"),
         ResolvedFile::Forbidden
+    );
+}
+
+#[test]
+fn test_files_escape_and_destination_safety() {
+    let tmp = TempDir::new().unwrap();
+    let project_dir = tmp.path().join("project");
+    let data_dir = tmp.path().join("data");
+    let outside_dir = tmp.path().join("outside");
+    let protected_dir = project_dir.join("protected");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::create_dir_all(&protected_dir).unwrap();
+
+    let src_file = tmp.path().join("src.json");
+    fs::write(&src_file, b"{\"managed\":true}\n").unwrap();
+    let outside_secret = outside_dir.join("secret.json");
+    fs::write(&outside_secret, b"{\"leaked\":1}\n").unwrap();
+
+    symlink(&outside_dir, project_dir.join("sub")).unwrap();
+    symlink(&outside_secret, project_dir.join("dest_link.json")).unwrap();
+    let ordinary_dir = project_dir.join("ordinary");
+    fs::create_dir_all(&ordinary_dir).unwrap();
+    symlink(&ordinary_dir, protected_dir.join("redirect")).unwrap();
+
+    let run_single = |entry: FileEntry, roots: Vec<String>| {
+        files::run_manifest(&FilesManifest {
+            project_dir: Some(project_dir.to_string_lossy().to_string()),
+            data_dir: data_dir.to_string_lossy().to_string(),
+            protected_roots: roots,
+            entries: vec![entry],
+        })
+    };
+
+    // Symlinked target directory escaping project_dir
+    assert!(run_single(copy_entry("escaped.txt", &["sub"], &src_file), vec![]).is_err());
+    assert!(!outside_dir.join("escaped.txt").exists());
+
+    // Merge on symlinked destination escaping project_dir must not read/overwrite external file
+    assert!(run_single(
+        FileEntry {
+            strategy: FileStrategy::Merge,
+            format: Format::Json,
+            ..copy_entry("dest_link.json", &["."], &src_file)
+        },
+        vec![],
+    )
+    .is_err());
+
+    // Directory-shaped destinations ending with `/` or `/.`
+    for bad in ["generated/", "generated/."] {
+        assert!(run_single(copy_entry(bad, &["."], &src_file), vec![]).is_err());
+        assert!(!project_dir.join("generated").exists());
+    }
+
+    // Traversing through protected directory via outward symlink
+    assert!(run_single(
+        copy_entry("protected/redirect/out.json", &["."], &src_file),
+        vec![protected_dir.to_string_lossy().to_string()],
+    )
+    .is_err());
+    assert!(!ordinary_dir.join("out.json").exists());
+}
+
+#[test]
+fn test_dir_sync_migration_and_manifest_safety() {
+    let tmp = TempDir::new().unwrap();
+    let project_dir = tmp.path().join("project");
+    let data_dir = tmp.path().join("data");
+    let legacy_target = tmp.path().join("external/legacy");
+    let src_dir = tmp.path().join("src_dir");
+    let outside_sentinel = tmp.path().join("outside_sentinel.txt");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&legacy_target).unwrap();
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(legacy_target.join("legacy.txt"), b"legacy\n").unwrap();
+    fs::write(src_dir.join("skill.md"), b"# Skill\n").unwrap();
+    fs::write(&outside_sentinel, b"keep-me\n").unwrap();
+
+    let dest = project_dir.join("skills");
+    symlink(&legacy_target, &dest).unwrap();
+
+    let run_dir_sync = |src: &Path| {
+        files::run_manifest(&FilesManifest {
+            project_dir: Some(project_dir.to_string_lossy().to_string()),
+            data_dir: data_dir.to_string_lossy().to_string(),
+            protected_roots: vec![],
+            entries: vec![dir_sync_entry("skills", src)],
+        })
+    };
+
+    // Invalid source filename containing `\` fails before removing legacy symlink
+    let bad_src = tmp.path().join("bad_src");
+    fs::create_dir_all(&bad_src).unwrap();
+    fs::write(bad_src.join(r"..\escape.txt"), b"bad\n").unwrap();
+    assert!(run_dir_sync(&bad_src).is_err());
+    assert!(fs::symlink_metadata(&dest).unwrap().file_type().is_symlink());
+
+    // Valid source migrates legacy external symlink cleanly while leaving external dir untouched
+    run_dir_sync(&src_dir).unwrap();
+    assert!(!fs::symlink_metadata(&dest).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read(dest.join("skill.md")).unwrap(), b"# Skill\n");
+    assert_eq!(fs::read(legacy_target.join("legacy.txt")).unwrap(), b"legacy\n");
+
+    // Malformed prune manifest paths (relative escape or absolute) must be rejected without deleting sentinel
+    let canon_dest = fs::canonicalize(&dest).unwrap();
+    let key = sha256_hex(canon_dest.to_string_lossy().as_bytes());
+    let manifest_path = data_dir.join("manifests").join(format!("{key}.json"));
+    let tampered = json!({
+        "dest": canon_dest.to_string_lossy(),
+        "files": { "../../outside_sentinel.txt": sha256_hex(b"keep-me\n") }
+    });
+    fs::write(&manifest_path, tampered.to_string()).unwrap();
+
+    assert!(run_dir_sync(&src_dir).is_err());
+    assert_eq!(fs::read(&outside_sentinel).unwrap(), b"keep-me\n");
+}
+
+#[test]
+fn test_env_compose_and_shims_safety() {
+    let tmp = TempDir::new().unwrap();
+    let src_env = tmp.path().join("src.env");
+    fs::write(&src_env, b"TOKEN=secret\n").unwrap();
+
+    let make_bindings = || {
+        let mut bindings = BTreeMap::new();
+        bindings.insert(
+            "TOKEN".to_string(),
+            BindingEntry {
+                source: src_env.to_string_lossy().to_string(),
+                key: "TOKEN".to_string(),
+                optional: false,
+                label: None,
+            },
+        );
+        bindings
+    };
+
+    // Dangling parent symlink & trailing `/` & Unix socket destination rejected
+    let absent = tmp.path().join("absent");
+    let dangling = tmp.path().join("dangling");
+    symlink(&absent, &dangling).unwrap();
+    assert!(
+        env::compose_manifest(&EnvComposeManifest {
+            projections: vec![ProjectionEntry {
+                dest: dangling.join("app.env").to_string_lossy().to_string(),
+                mode: "0600".to_string(),
+                base_path: None,
+                bindings: make_bindings(),
+            }],
+        })
+        .is_err()
+    );
+    assert!(!absent.exists());
+
+    assert!(
+        env::compose_manifest(&EnvComposeManifest {
+            projections: vec![ProjectionEntry {
+                dest: format!("{}/generated/", tmp.path().display()),
+                mode: "0600".to_string(),
+                base_path: None,
+                bindings: make_bindings(),
+            }],
+        })
+        .is_err()
+    );
+    assert!(!tmp.path().join("generated").exists());
+
+    let sock_path = tmp.path().join("app.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    let untouched = tmp.path().join("keep.env");
+    fs::write(&untouched, b"KEEP=1\n").unwrap();
+    assert!(
+        env::compose_manifest(&EnvComposeManifest {
+            projections: vec![
+                ProjectionEntry {
+                    dest: untouched.to_string_lossy().to_string(),
+                    mode: "0600".to_string(),
+                    base_path: None,
+                    bindings: make_bindings(),
+                },
+                ProjectionEntry {
+                    dest: sock_path.to_string_lossy().to_string(),
+                    mode: "0600".to_string(),
+                    base_path: None,
+                    bindings: make_bindings(),
+                },
+            ],
+        })
+        .is_err()
+    );
+    assert_eq!(fs::read(&untouched).unwrap(), b"KEEP=1\n");
+
+    // Shims: symlinked binDir, reserved manifest name, and protected target rejected
+    let ext_bin = tmp.path().join("ext_bin");
+    fs::create_dir_all(&ext_bin).unwrap();
+    let link_bin = tmp.path().join("link_bin");
+    symlink(&ext_bin, &link_bin).unwrap();
+    let exe = tmp.path().join("exe");
+    fs::write(&exe, b"#!/bin/sh\n").unwrap();
+
+    assert!(
+        shims::run_manifest(&ShimsManifest {
+            bin_dir: link_bin.to_string_lossy().to_string(),
+            shims: vec![ShimEntry {
+                name: "tool".to_string(),
+                target: exe.to_string_lossy().to_string(),
+            }],
+            protected_roots: vec![],
+        })
+        .is_err()
+    );
+    assert!(fs::read_dir(&ext_bin).unwrap().next().is_none());
+
+    let real_bin = tmp.path().join("real_bin");
+    fs::create_dir_all(&real_bin).unwrap();
+    assert!(
+        shims::run_manifest(&ShimsManifest {
+            bin_dir: real_bin.to_string_lossy().to_string(),
+            shims: vec![ShimEntry {
+                name: ".CHIPS-SHIMS-MANIFEST".to_string(),
+                target: exe.to_string_lossy().to_string(),
+            }],
+            protected_roots: vec![],
+        })
+        .is_err()
+    );
+
+    let prot_dir = tmp.path().join("prot_exec_dir");
+    fs::create_dir_all(&prot_dir).unwrap();
+    let prot_exe = prot_dir.join("secret_exe");
+    fs::write(&prot_exe, b"#!/bin/sh\n").unwrap();
+    assert!(
+        shims::run_manifest(&ShimsManifest {
+            bin_dir: real_bin.to_string_lossy().to_string(),
+            shims: vec![ShimEntry {
+                name: "tool".to_string(),
+                target: prot_exe.to_string_lossy().to_string(),
+            }],
+            protected_roots: vec![prot_dir.to_string_lossy().to_string()],
+        })
+        .is_err()
     );
 }

@@ -274,55 +274,261 @@
     }
     existing_pem=0
 
-    mkdir -p "$(dirname "$out")" "$out_dir"
-    for cert in "$out_dir"/*.pem; do
-      [ -e "$cert" ] || break
-      existing_pem=1
-      break
-    done
+    out_parent="$(dirname "$out_dir")"
+    out_file_parent="$(dirname "$out")"
+
+    tmp_out=""
+    tmp_dir=""
+    tmp_key=""
+    tmp_crt=""
+    tmp_pem=""
+    trap '${pkgs.coreutils}/bin/rm -rf "$tmp_out" "$tmp_dir" "$tmp_key" "$tmp_crt" "$tmp_pem"' EXIT
+
+    assert_no_symlink() {
+      local p="$1"
+      local label="$2"
+      if [ -L "$p" ]; then
+        echo "haproxy: refusing symlink $label: $p" >&2
+        exit 1
+      fi
+    }
+
+    lock_file="''${out}.lock"
+    assert_no_symlink "$out_file_parent" "pemFile parent"
+    mkdir -p "$out_file_parent"
+
+    assert_no_symlink "$lock_file" "pem lockfile"
+    if [ -e "$lock_file" ] && [ ! -f "$lock_file" ]; then
+      echo "haproxy: pem lockfile exists and is not a regular file: $lock_file" >&2
+      exit 1
+    fi
+    umask 077
+    exec {lock_fd}>>"$lock_file"
+    ${pkgs.flock}/bin/flock -x "$lock_fd"
+
+    assert_no_symlink "$out" "pemFile"
+    if [ -e "$out" ] && [ ! -f "$out" ]; then
+      echo "haproxy: pemFile exists and is not a regular file: $out" >&2
+      exit 1
+    fi
+
+    if [ "$lego_enabled" -eq 1 ]; then
+      assert_no_symlink "$pem" "lego PEM"
+      assert_no_symlink "$pem_dir" "lego PEM directory"
+      if [ -e "$pem_dir" ] && [ ! -d "$pem_dir" ]; then
+        echo "haproxy: lego PEM directory exists and is not a directory: $pem_dir" >&2
+        exit 1
+      fi
+
+      assert_no_symlink "$out_dir" "pemDirectory"
+      assert_no_symlink "$out_parent" "pemDirectory parent"
+      if [ -e "$out_dir" ] && [ ! -d "$out_dir" ]; then
+        echo "haproxy: pemDirectory exists and is not a directory: $out_dir" >&2
+        exit 1
+      fi
+
+      mkdir -p "$out_parent"
+      umask 077
+      mkdir -p "$out_dir"
+      assert_no_symlink "$out_dir" "pemDirectory"
+      chmod 700 "$out_dir"
+      for cert in "$out_dir"/*.pem; do
+        if [ -L "$cert" ] && [ -e "$cert" ]; then
+          echo "haproxy: refusing symlink PEM entry: $cert" >&2
+          exit 1
+        fi
+        if [ -e "$cert" ] && [ ! -L "$cert" ] && [ ! -f "$cert" ]; then
+          echo "haproxy: refusing non-regular PEM entry: $cert" >&2
+          exit 1
+        fi
+        if [ ! -L "$cert" ] && [ -f "$cert" ] && [ -s "$cert" ]; then
+          existing_pem=1
+        fi
+      done
+    fi
+
+    sync_pem_dir() {
+      local staged_dir="$1"
+      local -A staged_set=()
+      for staged in "$staged_dir"/*.pem; do
+        [ -e "$staged" ] || break
+        local base
+        base="$(basename "$staged")"
+        staged_set["$base"]=1
+        if [ -L "$out_dir/$base" ] || { [ -e "$out_dir/$base" ] && [ ! -f "$out_dir/$base" ]; }; then
+          echo "haproxy: refusing symlink or non-regular PEM destination: $out_dir/$base" >&2
+          exit 1
+        fi
+      done
+      for existing in "$out_dir"/*.pem; do
+        [ -e "$existing" ] || [ -L "$existing" ] || continue
+        local base
+        base="$(basename "$existing")"
+        if [[ -z "''${staged_set[$base]+set}" ]] && [ -e "$existing" ] && [ ! -L "$existing" ] && [ ! -f "$existing" ]; then
+          echo "haproxy: refusing non-regular PEM entry in pemDirectory: $existing" >&2
+          exit 1
+        fi
+      done
+      for staged in "$staged_dir"/*.pem; do
+        [ -e "$staged" ] || break
+        local base
+        base="$(basename "$staged")"
+        chmod 600 "$staged"
+        ${pkgs.coreutils}/bin/mv -fT "$staged" "$out_dir/$base"
+      done
+      for existing in "$out_dir"/*.pem; do
+        [ -e "$existing" ] || [ -L "$existing" ] || continue
+        local base
+        base="$(basename "$existing")"
+        if [[ -z "''${staged_set[$base]+set}" ]]; then
+          rm -f "$existing"
+        fi
+      done
+    }
 
     if [ "$lego_enabled" -eq 1 ] && [ -s "$pem" ]; then
-      umask 077
+      if [ -L "$pem" ] || [ ! -f "$pem" ]; then
+        echo "haproxy: refusing symlink or non-regular lego PEM: $pem" >&2
+        exit 1
+      fi
       tmp_out="$(${pkgs.coreutils}/bin/mktemp "$out.tmp.XXXXXX")"
-      trap 'rm -f "$tmp_out"' EXIT
+      tmp_dir="$(${pkgs.coreutils}/bin/mktemp -d "''${out_dir}.tmp.XXXXXX")"
       cp "$pem" "$tmp_out"
-      mv -f "$tmp_out" "$out"
-      rm -f "$out_dir"/*.pem
+      chmod 600 "$tmp_out"
       copied=0
       for cert in "$pem_dir"/*.pem; do
-        [ -e "$cert" ] || break
-        cp "$cert" "$out_dir"/
+        [ -e "$cert" ] || [ -L "$cert" ] || continue
+        if [ -L "$cert" ] || [ ! -f "$cert" ]; then
+          echo "haproxy: refusing symlink or non-regular lego PEM: $cert" >&2
+          exit 1
+        fi
+        if [ ! -s "$cert" ]; then
+          continue
+        fi
+        dest="$tmp_dir/$(basename "$cert")"
+        cp "$cert" "$dest"
+        chmod 600 "$dest"
         copied=1
       done
       if [ "$copied" -eq 0 ]; then
-        cp "$out" "$out_dir/default.pem"
+        cp "$tmp_out" "$tmp_dir/default.pem"
+        chmod 600 "$tmp_dir/default.pem"
       fi
+      sync_pem_dir "$tmp_dir"
+      ${pkgs.coreutils}/bin/mv -fT "$tmp_out" "$out"
       echo "haproxy: lego PEM written to $out"
-    elif [ ! -s "$out" ] && [ "$existing_pem" -eq 0 ]; then
-      echo "haproxy: generating self-signed fallback cert at $out and $out_dir/default.pem" >&2
-      umask 077
+    elif [ "$lego_enabled" -eq 1 ] && [ "$existing_pem" -eq 0 ] && [ ! -L "$out" ] && [ -f "$out" ] && [ -s "$out" ]; then
+      echo "haproxy: populating $out_dir/default.pem from existing $out" >&2
+      tmp_dir="$(${pkgs.coreutils}/bin/mktemp -d "''${out_dir}.tmp.XXXXXX")"
+      cp "$out" "$tmp_dir/default.pem"
+      chmod 600 "$tmp_dir/default.pem"
+      sync_pem_dir "$tmp_dir"
+    elif { [ "$lego_enabled" -eq 0 ] && { [ ! -f "$out" ] || [ ! -s "$out" ]; }; } || { [ "$lego_enabled" -eq 1 ] && [ ! -s "$out" ] && [ "$existing_pem" -eq 0 ]; }; then
+      if [ "$lego_enabled" -eq 1 ]; then
+        echo "haproxy: generating self-signed fallback cert at $out and $out_dir/default.pem" >&2
+      else
+        echo "haproxy: generating self-signed fallback cert at $out" >&2
+      fi
       tmp_key="$(${pkgs.coreutils}/bin/mktemp)"
       tmp_crt="$(${pkgs.coreutils}/bin/mktemp)"
       tmp_pem="$(${pkgs.coreutils}/bin/mktemp "$out.tmp.XXXXXX")"
-      trap 'rm -f "$tmp_crt" "$tmp_key" "$tmp_pem"' EXIT
       ${pkgs.openssl}/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
         -subj "/CN=${fallbackApex}" \
         -addext "subjectAltName=${fallbackSans}" \
         -keyout "$tmp_key" \
         -out "$tmp_crt" 2>/dev/null
       cat "$tmp_crt" "$tmp_key" > "$tmp_pem"
-      mv -f "$tmp_pem" "$out"
-      cp "$out" "$out_dir/default.pem"
+      chmod 600 "$tmp_pem"
+      if [ "$lego_enabled" -eq 1 ]; then
+        tmp_dir="$(${pkgs.coreutils}/bin/mktemp -d "''${out_dir}.tmp.XXXXXX")"
+        cp "$tmp_pem" "$tmp_dir/default.pem"
+        chmod 600 "$tmp_dir/default.pem"
+        sync_pem_dir "$tmp_dir"
+      fi
+      ${pkgs.coreutils}/bin/mv -fT "$tmp_pem" "$out"
+    fi
+  '';
+
+  validateHaproxyPem = pkgs.writeShellScriptBin "validate-haproxy-pem" ''
+    set -euo pipefail
+
+    out=${lib.escapeShellArg cfg.pemFile}
+    out_dir=${lib.escapeShellArg cfg.pemDirectory}
+    tls_path=${lib.escapeShellArg tlsCertPath}
+
+    out_parent="$(dirname "$out_dir")"
+    out_file_parent="$(dirname "$out")"
+
+    assert_no_symlink() {
+      local p="$1"
+      local label="$2"
+      if [ -L "$p" ]; then
+        echo "haproxy: refusing symlink $label: $p" >&2
+        exit 1
+      fi
+    }
+
+    assert_no_symlink "$tls_path" "TLS path"
+
+    lock_file="''${out}.lock"
+    if [ -f "$lock_file" ] && [ ! -L "$lock_file" ]; then
+      exec {lock_fd}<"$lock_file"
+      ${pkgs.flock}/bin/flock -s "$lock_fd"
+    fi
+
+    if [ "$tls_path" = "$out_dir" ]; then
+      assert_no_symlink "$out_dir" "pemDirectory"
+      assert_no_symlink "$out_parent" "pemDirectory parent"
+
+      if [ -e "$out_dir" ] && [ ! -d "$out_dir" ]; then
+        echo "haproxy: pemDirectory exists and is not a directory: $out_dir" >&2
+        exit 1
+      fi
+
+      if [ ! -d "$out_dir" ]; then
+        echo "haproxy: TLS certificate path missing at $tls_path; run build-haproxy-pem before starting haproxy" >&2
+        exit 1
+      fi
+
+      found_usable=0
+      for cert in "$out_dir"/*.pem; do
+        [ -e "$cert" ] || [ -L "$cert" ] || continue
+        if [ -L "$cert" ]; then
+          echo "haproxy: refusing symlink PEM entry: $cert" >&2
+          exit 1
+        fi
+        if [ ! -f "$cert" ]; then
+          echo "haproxy: refusing non-regular PEM entry: $cert" >&2
+          exit 1
+        fi
+        if [ ! -s "$cert" ]; then
+          echo "haproxy: refusing empty PEM entry: $cert" >&2
+          exit 1
+        fi
+        found_usable=1
+      done
+      if [ "$found_usable" -eq 0 ]; then
+        echo "haproxy: no usable PEM files in $out_dir; run build-haproxy-pem before starting haproxy" >&2
+        exit 1
+      fi
+    else
+      assert_no_symlink "$out" "pemFile"
+      assert_no_symlink "$out_file_parent" "pemFile parent"
+      if [ -L "$tls_path" ] || [ ! -f "$tls_path" ] || [ ! -s "$tls_path" ]; then
+        echo "haproxy: TLS certificate file missing, symlinked, or empty at $tls_path; run build-haproxy-pem before starting haproxy" >&2
+        exit 1
+      fi
     fi
   '';
 
   haproxyExec = pkgs.writeShellScriptBin "haproxy-exec" ''
-    if [ "$(id -u)" -ne 0 ]; then
-      ${optionalString cfg.frontends.https.enable "${buildHaproxyPem}/bin/build-haproxy-pem"}
-    elif [ ! -e ${lib.escapeShellArg tlsCertPath} ]; then
-      echo "haproxy: TLS certificate path missing at ${tlsCertPath}; run build-haproxy-pem before starting haproxy" >&2
-      exit 1
-    fi
+    set -euo pipefail
+    ${optionalString cfg.frontends.https.enable ''
+      if [ "$(id -u)" -ne 0 ]; then
+        ${buildHaproxyPem}/bin/build-haproxy-pem
+      fi
+      ${validateHaproxyPem}/bin/validate-haproxy-pem
+    ''}
     exec ${cfg.package}/sbin/haproxy -W -f ${haproxyCfg}
   '';
 

@@ -1596,7 +1596,7 @@ with lib; let
       foldl' (acc: e: let
         prev = acc.${e.drvPath} or null;
       in
-        if prev == null || (e.isKnownDrv && !prev.isKnownDrv)
+        if prev == null || ((e.isKnownDrv or false) && !(prev.isKnownDrv or false))
         then acc // {${e.drvPath} = e;}
         else acc)
       {}

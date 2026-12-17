@@ -8,17 +8,20 @@
   inherit
     (lib)
     concatMap
+    concatMapStringsSep
     concatStringsSep
     drop
     escapeShellArg
+    filter
     filterAttrs
     flatten
     foldl
+    hasInfix
+    hasPrefix
     head
     imap0
     mapAttrs
     mapAttrsToList
-    mkBefore
     mkDefault
     mkEnableOption
     mkIf
@@ -27,8 +30,12 @@
     optional
     optionalAttrs
     optionalString
+    removePrefix
     replaceStrings
+    splitString
+    toLower
     types
+    unique
     ;
   inherit (pkgs) writeText;
   inherit (pkgs.writers) writeBashBin;
@@ -38,6 +45,7 @@
   isAnyInstanceEnabled = foldl (x: y: x || y) false (mapAttrsToList (_: instance: instance.enable) cfg.instances);
 
   nginx = config.services.nginx;
+  hasProjectDir = config.dir.project != null && config.dir.project != "/dev/null";
   projectDirOrDot =
     if config.dir.project != null
     then config.dir.project
@@ -45,26 +53,236 @@
 
   escapePhpSingle = s: replaceStrings ["\\" "'"] ["\\\\" "\\'"] s;
 
+  trimStr = s: let
+    m = builtins.match "^[[:space:]]*(.*[^[:space:]])[[:space:]]*$" s;
+  in
+    if m == null
+    then ""
+    else head m;
+
+  parseSectionHeader = line: let
+    trimmed = trimStr line;
+    parts = splitString "]" (removePrefix "[" trimmed);
+    secName = trimStr (head parts);
+    after = trimStr (concatStringsSep "]" (drop 1 parts));
+  in
+    if hasPrefix "[" trimmed && builtins.length parts >= 2 && (after == "" || hasPrefix ";" after)
+    then secName
+    else null;
+
+  extractIniEnvRefs = s:
+    unique (map head (filter builtins.isList (builtins.split "\\$\\{([A-Za-z_][A-Za-z0-9_]*)\\}" s)));
+
+  parseAutoPrependValue = line: rawRhs:
+    if hasPrefix "\"" rawRhs
+    then let
+      m = builtins.match "^\"([^\"]*)\"[[:space:]]*(;.*)?$" rawRhs;
+    in
+      if m == null
+      then throw "Invalid quoted auto_prepend_file directive in php.ini: ${line}"
+      else {
+        value = head m;
+        expandEnv = true;
+      }
+    else if hasPrefix "'" rawRhs
+    then let
+      m = builtins.match "^'([^']*)'[[:space:]]*(;.*)?$" rawRhs;
+    in
+      if m == null
+      then throw "Invalid quoted auto_prepend_file directive in php.ini: ${line}"
+      else {
+        value = head m;
+        expandEnv = false;
+      }
+    else let
+      beforeComment = head (builtins.match "^([^;]*)(;.*)?$" rawRhs);
+      trimmedMatch = builtins.match "^[[:space:]]*(.*[^[:space:]])[[:space:]]*$" beforeComment;
+      val =
+        if trimmedMatch == null
+        then ""
+        else head trimmedMatch;
+    in
+      if hasInfix "\"" val || hasInfix "'" val
+      then throw "Invalid auto_prepend_file directive in php.ini: ${line}"
+      else {
+        value = val;
+        expandEnv = true;
+      };
+
+  extractAutoPrepend = iniText: let
+    iniLines = splitString "\n" iniText;
+    step = state: line: let
+      sec = parseSectionHeader line;
+    in
+      if sec != null
+      then {
+        inGlobal = builtins.match "^(path|host)[[:space:]]*=.*$" (toLower sec) == null;
+        classified =
+          state.classified
+          ++ [
+            {
+              isPrepend = false;
+              inherit line;
+            }
+          ];
+      }
+      else let
+        m =
+          if state.inGlobal
+          then builtins.match "^[[:space:]]*auto_prepend_file[[:space:]]*=[[:space:]]*(.*)$" line
+          else null;
+      in {
+        inherit (state) inGlobal;
+        classified =
+          state.classified
+          ++ [
+            (
+              if m == null
+              then {
+                isPrepend = false;
+                inherit line;
+              }
+              else let
+                parsedVal = parseAutoPrependValue line (head m);
+              in {
+                isPrepend = true;
+                inherit (parsedVal) value expandEnv;
+              }
+            )
+          ];
+      };
+    finalState =
+      foldl step {
+        inGlobal = true;
+        classified = [];
+      }
+      iniLines;
+    inherit (finalState) classified;
+    prependDirectives = filter (c: c.isPrepend) classified;
+    prependFiles =
+      foldl (
+        acc: c:
+          if !c.isPrepend
+          then acc
+          else if c.value == "" || toLower c.value == "none"
+          then []
+          else [{inherit (c) value expandEnv;}]
+      ) []
+      classified;
+    strippedLines = map (c: c.line) (filter (c: !c.isPrepend) classified);
+  in {
+    inherit prependFiles;
+    hasSingleNativePrepend = builtins.length prependDirectives == 1 && prependFiles != [];
+    strippedConfig = concatStringsSep "\n" strippedLines;
+  };
+
+  renderPhpPrependRequire = entry:
+    if entry.expandEnv
+    then ''
+      require_once ((static function (): string {
+          return preg_replace_callback('/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/', static function (array $m): string {
+              if ($m[1] === 'CHIPS_PHP_UNSET_KEYS' || $m[1] === 'CHIPS_CLI_PHP_UNSET_KEYS') {
+                  return $m[0];
+              }
+              $v = getenv($m[1], true);
+              return $v === false ? $m[0] : $v;
+          }, '${escapePhpSingle entry.value}');
+      })());
+    ''
+    else ''
+      require_once '${escapePhpSingle entry.value}';
+    '';
+
+  mkCombinedPrepend = tag: prependFiles:
+    writeText "chips-php-prepend-${tag}.php" ''
+      <?php
+      ${optionalString (cfg.sharedEnv != {}) "require_once '${escapePhpSingle "${sharedEnvPrepend}"}';"}
+      ${concatMapStringsSep "\n" renderPhpPrependRequire prependFiles}
+    '';
+
+  isValidEnvKey = k: builtins.match "[A-Za-z_][A-Za-z0-9_]*" k != null;
+  reservedEnvKeys = ["CHIPS_PHP_UNSET_KEYS" "CHIPS_CLI_PHP_UNSET_KEYS"];
+  invalidKeysOf = attrs: filter (k: !(isValidEnvKey k)) (builtins.attrNames attrs);
+  reservedKeysOf = attrs: filter (k: builtins.elem k reservedEnvKeys) (builtins.attrNames attrs);
+  invalidSharedEnvKeys = invalidKeysOf cfg.sharedEnv;
+  invalidGlobalPhpEnvKeys = invalidKeysOf cfg.phpEnv;
+  invalidInstancePhpEnvEntries = flatten (
+    mapAttrsToList (
+      name: opts:
+        map (k: "services.php.instances.${name}.phpEnv.${builtins.toJSON k}") (invalidKeysOf opts.phpEnv)
+    )
+    cfg.instances
+  );
+  reservedSharedEnvKeys = reservedKeysOf cfg.sharedEnv;
+  reservedGlobalPhpEnvKeys = reservedKeysOf cfg.phpEnv;
+  reservedInstancePhpEnvEntries = flatten (
+    mapAttrsToList (
+      name: opts:
+        map (k: "services.php.instances.${name}.phpEnv.${builtins.toJSON k}") (reservedKeysOf opts.phpEnv)
+    )
+    cfg.instances
+  );
+
+  useDirectSsl = config.project.proxy == "none" && config.programs.lego.enable;
+
   sharedEnvPrepend = writeText "chips-php-shared-env.php" ''
     <?php
+    (function () {
+    $unsetRaw = getenv('CHIPS_PHP_UNSET_KEYS', true);
+    if ($unsetRaw === false || $unsetRaw === ''') {
+        $unsetRaw = $_ENV['CHIPS_PHP_UNSET_KEYS'] ?? ''';
+    }
+    $unsetKeys = [];
+    if ($unsetRaw !== ''') {
+        foreach (explode(',', $unsetRaw) as $__chips_uk) {
+            if ($__chips_uk !== ''' && preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $__chips_uk)) {
+                $unsetKeys[$__chips_uk] = true;
+                putenv($__chips_uk);
+                unset($_ENV[$__chips_uk], $_SERVER[$__chips_uk]);
+            }
+        }
+    }
     ${concatStringsSep "\n" (
       mapAttrsToList (k: v: let
         ek = escapePhpSingle k;
         ev = escapePhpSingle v;
       in ''
-        if (!isset($_ENV['${ek}']) || $_ENV['${ek}'] === ''') {
-            $_ENV['${ek}'] = '${ev}';
-        }
-        if (!isset($_SERVER['${ek}']) || $_SERVER['${ek}'] === ''') {
-            $_SERVER['${ek}'] = '${ev}';
-        }
-        if (getenv('${ek}') === false || getenv('${ek}') === ''') {
-            putenv('${ek}=${ev}');
+        if (!isset($unsetKeys['${ek}'])) {
+            $val = getenv('${ek}', true);
+            $resolved = ($val !== false) ? $val : '${ev}';
+            if (!isset($_ENV['${ek}']) || $_ENV['${ek}'] === ''') {
+                $_ENV['${ek}'] = $resolved;
+            }
+            if (!isset($_SERVER['${ek}']) || $_SERVER['${ek}'] === ''') {
+                $_SERVER['${ek}'] = $resolved;
+            }
+            if ($val === false) {
+                putenv('${ek}=${ev}');
+            }
         }
       '')
       cfg.sharedEnv
     )}
+    })();
   '';
+
+  envValueToStr = value:
+    if true == value
+    then "yes"
+    else if false == value
+    then "no"
+    else toString value;
+
+  resolveEnvFilePath = f: let
+    s = toString f;
+  in
+    if hasPrefix "/" s
+    then s
+    else if hasProjectDir
+    then "${config.dir.project}/${removePrefix "./" s}"
+    else if hasInfix "/" s
+    then s
+    else "./${s}";
 
   defaultExtensions = {
     enabled,
@@ -147,7 +365,7 @@
       };
 
       envFiles = mkOption {
-        type = listOf path;
+        type = listOf (either path str);
         default = [];
         description = "List of environment files.";
       };
@@ -325,14 +543,38 @@ in {
   };
 
   config = mkMerge [
+    {
+      assertions = [
+        {
+          assertion = invalidSharedEnvKeys == [];
+          message = "services.php.sharedEnv contains invalid environment variable name(s): ${concatStringsSep ", " invalidSharedEnvKeys}";
+        }
+        {
+          assertion = invalidGlobalPhpEnvKeys == [];
+          message = "services.php.phpEnv contains invalid environment variable name(s): ${concatStringsSep ", " invalidGlobalPhpEnvKeys}";
+        }
+        {
+          assertion = invalidInstancePhpEnvEntries == [];
+          message = "services.php instance phpEnv contains invalid environment variable name(s): ${concatStringsSep ", " invalidInstancePhpEnvEntries}";
+        }
+        {
+          assertion = reservedSharedEnvKeys == [];
+          message = "services.php.sharedEnv must not set reserved internal key(s): ${concatStringsSep ", " reservedSharedEnvKeys}";
+        }
+        {
+          assertion = reservedGlobalPhpEnvKeys == [];
+          message = "services.php.phpEnv must not set reserved internal key(s): ${concatStringsSep ", " reservedGlobalPhpEnvKeys}";
+        }
+        {
+          assertion = reservedInstancePhpEnvEntries == [];
+          message = "services.php instance phpEnv must not set reserved internal key(s): ${concatStringsSep ", " reservedInstancePhpEnvEntries}";
+        }
+      ];
+    }
+
     (mkIf (cfg.sharedEnv != {}) {
       services.phpfpm.extraPhpEnv = cfg.sharedEnv;
       devShell.env = mapAttrs (_: mkDefault) cfg.sharedEnv;
-      programs.php.extraConfig = mkIf config.programs.php.enable (
-        mkBefore ''
-          auto_prepend_file=${sharedEnvPrepend}
-        ''
-      );
     })
 
     (mkIf isAnyInstanceEnabled (mkMerge [
@@ -346,27 +588,54 @@ in {
 
               baseSettings = cfg.poolConfig // baseListenSettings // opts.poolConfig;
               phpEnv = cfg.phpEnv // opts.phpEnv;
+              resolvedEnvFiles = map resolveEnvFilePath opts.envFiles;
 
               mkPool = variant: {
                 extraConfig,
                 extensions ? null,
                 extraSettings ? {},
                 ondemand ? true,
-              }: {
+              }: let
+                parsedIni = extractAutoPrepend extraConfig;
+                rawPrependEnvRefs = unique (
+                  concatMap (
+                    entry:
+                      if entry.expandEnv
+                      then extractIniEnvRefs entry.value
+                      else []
+                  )
+                  parsedIni.prependFiles
+                );
+                prependEnvRefs = filter (k: !(builtins.elem k reservedEnvKeys)) rawPrependEnvRefs;
+                hasReservedPrependEnvRef = builtins.any (k: builtins.elem k reservedEnvKeys) rawPrependEnvRefs;
+                useNativePrepend =
+                  cfg.sharedEnv
+                  == {}
+                  && parsedIni.hasSingleNativePrepend
+                  && !hasReservedPrependEnvRef
+                  && (prependEnvRefs == [] || (phpEnv == {} && resolvedEnvFiles == []));
+                hasPrepend = !useNativePrepend && (cfg.sharedEnv != {} || parsedIni.prependFiles != []);
+                combinedPrepend = mkCombinedPrepend "${name}-${variant}" parsedIni.prependFiles;
+              in {
                 user = cfg.user;
                 group = cfg.group;
                 phpPackage = opts.php.pkg.buildEnv {
                   extraConfig =
-                    optionalString (cfg.sharedEnv != {}) ''
-                      auto_prepend_file=${sharedEnvPrepend}
-                    ''
-                    + extraConfig;
+                    if useNativePrepend
+                    then extraConfig
+                    else
+                      optionalString hasPrepend ''
+                        auto_prepend_file=${combinedPrepend}
+                      ''
+                      + parsedIni.strippedConfig;
                   extensions =
                     if extensions == null
                     then opts.php.extensions
                     else extensions;
                 };
                 inherit phpEnv;
+                envFiles = resolvedEnvFiles;
+                inheritEnv = prependEnvRefs;
                 settings =
                   baseSettings
                   // optionalAttrs ondemand {"pm" = mkDefault "ondemand";}
@@ -385,6 +654,7 @@ in {
               spxPool = mkPool "spx" {
                 extraConfig = ''
                   ${opts.php.extraConfig}
+                  [PHP]
                   spx.data_dir=${opts.dataDir}/spx
                   spx.http_enabled=1
                   spx.http_key=${opts.spx.httpKey}
@@ -400,6 +670,7 @@ in {
               xdebugPool = mkPool "xdebug" {
                 extraConfig = ''
                   ${opts.php.extraConfig}
+                  [PHP]
                   xdebug.mode=debug
                   xdebug.start_with_request=trigger
                   ${optionalString (opts.xdebug.clientHost != null) "xdebug.client_host=${opts.xdebug.clientHost}"}
@@ -423,6 +694,7 @@ in {
               pcovPool = mkPool "pcov" {
                 extraConfig = ''
                   ${opts.php.extraConfig}
+                  [PHP]
                   pcov.enabled=1
                   pcov.directory=${projectDirOrDot}
                   pcov.exclude="~(vendor|tests|node_modules)~"
@@ -514,7 +786,11 @@ in {
                       listen = mkDefault [
                         {
                           addr = config.project.address;
-                          port = config.services.nginx.defaultHTTPListenPort;
+                          port =
+                            if useDirectSsl
+                            then config.services.nginx.defaultSSLListenPort
+                            else config.services.nginx.defaultHTTPListenPort;
+                          ssl = useDirectSsl;
                         }
                       ];
                       root = opts.publicDir;
@@ -582,7 +858,7 @@ in {
                         '';
                       };
                     }
-                    // optionalAttrs (config.project.proxy == "none" && config.programs.lego.enable) {
+                    // optionalAttrs useDirectSsl {
                       onlySSL = true;
                       sslCertificate = config.programs.lego.certFile;
                       sslCertificateKey = config.programs.lego.keyFile;
@@ -654,17 +930,123 @@ in {
         );
       }
 
+      (mkIf useDirectSsl {
+        ports.allocations.nginx-ssl = {
+          host = config.project.address;
+          port = config.services.nginx.defaultSSLListenPort;
+          owner = "nginx";
+        };
+      })
+
       {
         devShell.contents = flatten (
           mapAttrsToList (
             name: opts: let
+              cliPhpEnv = cfg.phpEnv // opts.phpEnv;
+              sharedUnsetKeys = builtins.attrNames (filterAttrs (_: v: v == "") cfg.sharedEnv);
+              cliUnsetKeys = builtins.attrNames (filterAttrs (_: v: v == "") (cfg.sharedEnv // cliPhpEnv));
+              cliEnvFileArgs = concatMapStringsSep " " (f: escapeShellArg (resolveEnvFilePath f)) opts.envFiles;
+              seedSharedUnsetEntries =
+                concatMapStringsSep "\n" (
+                  k: "__chips_cli_env_unset[${escapeShellArg k}]=1"
+                )
+                sharedUnsetKeys;
+              cliEnvPrefix = concatStringsSep "\n" (
+                ["unset CHIPS_PHP_UNSET_KEYS CHIPS_CLI_PHP_UNSET_KEYS"]
+                ++ (mapAttrsToList (
+                    k: v:
+                      if v == ""
+                      then "unset ${k}"
+                      else "export ${k}=${escapeShellArg (envValueToStr v)}"
+                  )
+                  cfg.sharedEnv)
+                ++ (optional (opts.envFiles != []) ''
+                  declare -A __chips_cli_env_set=()
+                  declare -A __chips_cli_env_unset=()
+                  ${seedSharedUnsetEntries}
+                  __chips_cli_env_tmp="$(${pkgs.coreutils}/bin/mktemp)"
+                  trap '${pkgs.coreutils}/bin/rm -f "$__chips_cli_env_tmp"' EXIT
+                  ${pkgs.coreutils}/bin/env -i ${pkgs.bash}/bin/bash -c '
+                    set -e
+                    unset PWD OLDPWD _ PATH
+                    while [ "$#" -gt 0 ]; do
+                      if [ -f "$1" ]; then
+                        set -a
+                        { source "$1"; } >&2
+                        set +a
+                      fi
+                      shift
+                    done
+                    exec ${pkgs.coreutils}/bin/env -u SHLVL -0
+                  ' _ ${cliEnvFileArgs} > "$__chips_cli_env_tmp" || exit $?
+
+                  while IFS= read -r -d "" __chips_cli_env_entry; do
+                    [[ "$__chips_cli_env_entry" == *=* ]] || continue
+                    __chips_cli_env_k="''${__chips_cli_env_entry%%=*}"
+                    __chips_cli_env_v="''${__chips_cli_env_entry#*=}"
+                    [[ "$__chips_cli_env_k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+                    [[ "$__chips_cli_env_k" == CHIPS_PHP_UNSET_KEYS || "$__chips_cli_env_k" == CHIPS_CLI_PHP_UNSET_KEYS ]] && continue
+                    if [ -z "$__chips_cli_env_v" ]; then
+                      __chips_cli_env_unset["$__chips_cli_env_k"]=1
+                      unset '__chips_cli_env_set[$__chips_cli_env_k]'
+                    else
+                      __chips_cli_env_set["$__chips_cli_env_k"]="$__chips_cli_env_v"
+                      unset '__chips_cli_env_unset[$__chips_cli_env_k]'
+                    fi
+                  done < "$__chips_cli_env_tmp"
+                  ${pkgs.coreutils}/bin/rm -f "$__chips_cli_env_tmp"
+                  trap - EXIT
+
+                  for __chips_cli_env_k in "''${!__chips_cli_env_set[@]}"; do
+                    export "$__chips_cli_env_k=''${__chips_cli_env_set[$__chips_cli_env_k]}"
+                  done
+                '')
+                ++ (mapAttrsToList (
+                    k: v:
+                      if v == ""
+                      then
+                        "unset ${k}"
+                        + optionalString (opts.envFiles != []) "\n__chips_cli_env_unset[${escapeShellArg k}]=1"
+                      else
+                        "export ${k}=${escapeShellArg (envValueToStr v)}"
+                        + optionalString (opts.envFiles != []) "\nunset '__chips_cli_env_unset[${escapeShellArg k}]'"
+                  )
+                  cliPhpEnv)
+                ++ (
+                  if opts.envFiles != []
+                  then [
+                    ''
+                      if [ "''${#__chips_cli_env_unset[@]}" -gt 0 ]; then
+                        for __chips_cli_env_uk in "''${!__chips_cli_env_unset[@]}"; do
+                          unset "$__chips_cli_env_uk"
+                        done
+                        ${optionalString (!(cliPhpEnv ? CHIPS_PHP_UNSET_KEYS)) ''
+                        __chips_cli_env_list=("''${!__chips_cli_env_unset[@]}")
+                        export CHIPS_PHP_UNSET_KEYS="$(
+                          IFS=,
+                          printf '%s' "''${__chips_cli_env_list[*]}"
+                        )"
+                      ''}
+                      fi
+                      unset __chips_cli_env_tmp __chips_cli_env_set __chips_cli_env_unset __chips_cli_env_list __chips_cli_env_entry __chips_cli_env_k __chips_cli_env_v __chips_cli_env_uk
+                    ''
+                  ]
+                  else
+                    (optional (cliUnsetKeys != [] && !(cliPhpEnv ? CHIPS_PHP_UNSET_KEYS))
+                      "export CHIPS_PHP_UNSET_KEYS=${escapeShellArg (concatStringsSep "," cliUnsetKeys)}")
+                )
+              );
+              parsedIni = extractAutoPrepend opts.php.extraConfig;
+
               mkPcovScripts =
                 if config.services.phpfpm.pools ? "${name}-pcov"
                 then [
                   (writeBashBin "php-pcov-${name}" ''
+                    ${cliEnvPrefix}
                     exec ${config.services.phpfpm.pools."${name}-pcov".phpPackage}/bin/php "$@"
                   '')
                   (writeBashBin "pcov-report-${name}" ''
+                    ${cliEnvPrefix}
                     cd ${escapeShellArg projectDirOrDot}
                     exec ${config.services.phpfpm.pools."${name}-pcov".phpPackage}/bin/php -d pcov.enabled=1 vendor/bin/phpunit --coverage-html ${escapeShellArg "${opts.dataDir}/pcov/html"} "$@"
                   '')
@@ -676,6 +1058,8 @@ in {
                 then let
                   php-eximer-entry = writeText "php-eximer-entry-${name}.php" ''
                     <?php
+                    ${optionalString (cfg.sharedEnv != {}) "require_once '${escapePhpSingle "${sharedEnvPrepend}"}';"}
+                    ${concatMapStringsSep "\n" renderPhpPrependRequire parsedIni.prependFiles}
                     (function () {
                       if (isset($_ENV['SENTRY_DSN']) && $_ENV['SENTRY_DSN']) {
                         require_once './vendor/autoload.php';
@@ -694,6 +1078,7 @@ in {
                   '';
                 in [
                   (writeBashBin "php-excimer-${name}" ''
+                    ${cliEnvPrefix}
                     exec ${config.services.phpfpm.pools."${name}-excimer".phpPackage}/bin/php -d auto_prepend_file=${php-eximer-entry} "$@"
                   '')
                 ]

@@ -9,10 +9,7 @@
   inherit (lib) escapeShellArg mkDefault mkEnableOption mkIf mkOption optional types;
   cfg = config.programs.rust;
 
-  chipsSyncCmd =
-    if pkgs ? chips-sync
-    then "${pkgs.chips-sync}/bin/chips-sync"
-    else "chips-sync";
+  chipsSyncCmd = "${pkgs.chips-sync or (pkgs.callPackage ../../../sync {})}/bin/chips-sync";
 
   workspaceFile =
     if cfg.workingDirectory != null

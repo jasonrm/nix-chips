@@ -42,30 +42,30 @@ else let
       arguments = ["lsp-proxy"];
     };
     languages = {
-      CSS.formatter.language_server.name = "biome";
-      GraphQL.formatter.language_server.name = "biome";
-      JSON.formatter.language_server.name = "biome";
-      JSONC.formatter.language_server.name = "biome";
+      CSS.formatter = [{language_server.name = "biome";}];
+      GraphQL.formatter = [{language_server.name = "biome";}];
+      JSON.formatter = [{language_server.name = "biome";}];
+      JSONC.formatter = [{language_server.name = "biome";}];
       JavaScript = {
         code_actions_on_format = {
           "source.fixAll.biome" = true;
           "source.organizeImports.biome" = true;
         };
-        formatter.language_server.name = "biome";
+        formatter = [{language_server.name = "biome";}];
       };
       TSX = {
         code_actions_on_format = {
           "source.fixAll.biome" = true;
           "source.organizeImports.biome" = true;
         };
-        formatter.language_server.name = "biome";
+        formatter = [{language_server.name = "biome";}];
       };
       TypeScript = {
         code_actions_on_format = {
           "source.fixAll.biome" = true;
           "source.organizeImports.biome" = true;
         };
-        formatter.language_server.name = "biome";
+        formatter = [{language_server.name = "biome";}];
       };
     };
   };

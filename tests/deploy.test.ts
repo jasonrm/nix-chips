@@ -1303,4 +1303,191 @@ describe("deploy CLI orchestration with mock Nomad API", () => {
     expect(attempts).toBe(2);
     expect(new URL(seenUrl).searchParams.get("region")).toBe("us-west");
   });
+
+  test("copies meta.localPaths to targetHost when localArtifacts and localDerivations are empty", async () => {
+    const { meta, nixCalls, baseDeps } = makeFixture();
+    meta.localArtifacts = {};
+    meta.localDerivations = [];
+    meta.localPaths = [{ storePath: "/nix/store/ccc-config.yaml" }];
+
+    expect(await runDeployCli(["--json"], baseDeps)).toBe(0);
+    expect(nixCalls).toContain(
+      "copy:ssh-ng://build-host:/nix/store/ccc-config.yaml",
+    );
+  });
+
+  test("aborts pre-flight on duplicate urlprefix- route even when trailing Fabio options differ", async () => {
+    const { jobSummaries, baseDeps } = makeFixture();
+    jobSummaries.push({
+      ID: "other-job-eng-4120",
+      Name: "other-job-eng-4120",
+      Type: "service",
+      Status: "running",
+      Meta: {
+        chips_managed: "true",
+        chips_env: "eng-4120",
+        chips_job: "other",
+        chips_app: "other",
+        chips_purge_vars: "[]",
+        chips_urls: "[]",
+      },
+    });
+    const prevFactory = baseDeps.nomadFactory;
+    baseDeps.nomadFactory = (addr: string, token?: string) => {
+      const client = prevFactory(addr, token);
+      client.getJob = async (id: string) => {
+        if (id === "other-job-eng-4120") {
+          return {
+            ID: "other-job-eng-4120",
+            Name: "other-job-eng-4120",
+            TaskGroups: [
+              {
+                Name: "web",
+                Services: [
+                  {
+                    Name: "conflict",
+                    Tags: [
+                      "urlprefix-demo.eng-4120.preview.example.com/ proto=https",
+                    ],
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        return null;
+      };
+      return client;
+    };
+
+    await expect(runDeployCli([], baseDeps)).rejects.toThrow(
+      /Route conflict.*other-job-eng-4120/,
+    );
+  });
+
+  test("zero-eval subcommands reject unmanaged jobs even when managed jobs are absent", async () => {
+    const { jobSummaries, baseDeps } = makeFixture();
+    jobSummaries.splice(0, jobSummaries.length, {
+      ID: "unmanaged-job",
+      Name: "unmanaged-job",
+      Type: "service",
+      Status: "running",
+      Meta: {},
+    });
+
+    await expect(
+      runDeployCli(["rm", "unmanaged-job"], baseDeps),
+    ).rejects.toThrow(/No nix-chips managed job found/);
+    await expect(
+      runDeployCli(["status", "unmanaged-job"], baseDeps),
+    ).rejects.toThrow(/No nix-chips managed job found/);
+  });
+
+  test("unmanaged route conflict aborts pre-flight without recommending deploy rm", async () => {
+    const { jobSummaries, baseDeps } = makeFixture();
+    jobSummaries.push({
+      ID: "external-ingress-job",
+      Name: "external-ingress-job",
+      Type: "service",
+      Status: "running",
+      Meta: {},
+    });
+    const prevFactory = baseDeps.nomadFactory;
+    baseDeps.nomadFactory = (addr: string, token?: string) => {
+      const client = prevFactory(addr, token);
+      client.getJob = async (id: string) => {
+        if (id === "external-ingress-job") {
+          return {
+            ID: "external-ingress-job",
+            Name: "external-ingress-job",
+            TaskGroups: [
+              {
+                Name: "web",
+                Services: [
+                  {
+                    Name: "external-web",
+                    Tags: ["urlprefix-demo.eng-4120.preview.example.com/"],
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        return null;
+      };
+      return client;
+    };
+
+    let errorMessage = "";
+    try {
+      await runDeployCli([], baseDeps);
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+    expect(errorMessage).toContain("Route conflict");
+    expect(errorMessage).toContain("external-ingress-job");
+    expect(errorMessage).toContain("unmanaged");
+    expect(errorMessage).not.toContain("deploy rm");
+  });
+
+  test("managed route conflict reports conflicting job and namespace without emitting unsafe deploy rm hint", async () => {
+    const { jobSummaries, baseDeps } = makeFixture();
+    const depsWithJobEnv = {
+      ...baseDeps,
+      env: {
+        ...baseDeps.env,
+        DEPLOY_JOB: "demo",
+      } as Record<string, string | undefined>,
+    };
+    jobSummaries.push({
+      ID: "other-eng-4120",
+      Name: "other-eng-4120",
+      Type: "service",
+      Status: "running",
+      Meta: {
+        chips_managed: "true",
+        chips_env: "eng-4120",
+        chips_job: "other",
+        chips_app: "other",
+        chips_purge_vars: JSON.stringify(["nomad/jobs/other-eng-4120"]),
+        chips_urls: "[]",
+      },
+    });
+    const prevFactory = depsWithJobEnv.nomadFactory;
+    depsWithJobEnv.nomadFactory = (addr: string, token?: string) => {
+      const client = prevFactory(addr, token);
+      client.getJob = async (id: string) => {
+        if (id === "other-eng-4120") {
+          return {
+            ID: "other-eng-4120",
+            Name: "other-eng-4120",
+            TaskGroups: [
+              {
+                Name: "web",
+                Services: [
+                  {
+                    Name: "other-web",
+                    Tags: ["urlprefix-demo.eng-4120.preview.example.com/"],
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        return null;
+      };
+      return client;
+    };
+
+    let errorMessage = "";
+    try {
+      await runDeployCli([], depsWithJobEnv);
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
+    expect(errorMessage).toContain("Route conflict");
+    expect(errorMessage).toContain("other-eng-4120");
+    expect(errorMessage).toContain('namespace "preview-ns"');
+    expect(errorMessage).not.toContain("deploy rm");
+  });
 });

@@ -30,6 +30,10 @@
       exit 1
     fi
     GITHUB_USERNAME=$1
+    if [[ ! "$GITHUB_USERNAME" =~ ^[A-Za-z0-9-]+$ ]]; then
+      echo "Invalid GitHub username '$GITHUB_USERNAME': expected ^[A-Za-z0-9-]+$" >&2
+      exit 1
+    fi
 
     tmp_keys=$(${pkgs.coreutils}/bin/mktemp)
     trap '${pkgs.coreutils}/bin/rm -f "$tmp_keys"' EXIT

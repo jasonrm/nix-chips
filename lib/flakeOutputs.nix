@@ -488,6 +488,7 @@ with nixpkgs.lib; let
       unstableOverlay
       nixpkgs-staging.overlays.default
       (final: prev: {
+        chips-sync = final.callPackage ../sync {};
         chips-deploy = final.writeShellScriptBin "deploy" ''
           exec ${final.bun}/bin/bun run ${../deploy}/cli.ts "$@"
         '';

@@ -29,7 +29,6 @@
     optionalAttrs
     optionalString
     optionals
-    replaceStrings
     types
     ;
 
@@ -51,11 +50,8 @@
     then logFile ++ [syslogLogFile]
     else [logFile syslogLogFile];
 
-  escapeIniPercent = replaceStrings ["%"] ["%%"];
-
   formatEnvEntry = programName: key: value: let
     hasNewline = s: hasInfix "\n" s || hasInfix "\r" s;
-    escapedValue = escapeIniPercent value;
     needsQuotes = s:
       s
       == ""
@@ -70,16 +66,16 @@
     then throw "programs.supervisord.programs.${programName}.environment.${key}: newlines are not allowed in supervisord environment values"
     else if hasInfix "\"" value
     then throw "programs.supervisord.programs.${programName}.environment.${key}: double quotes are not supported by supervisord-go environment parsing; use envFiles instead"
-    else if needsQuotes escapedValue
-    then "${key}=\"${escapedValue}\""
-    else "${key}=${escapedValue}";
+    else if needsQuotes value
+    then "${key}=\"${value}\""
+    else "${key}=${value}";
 
   formatRawEnvEntry = programName: entry: let
     hasNewline = s: hasInfix "\n" s || hasInfix "\r" s;
   in
     if hasNewline entry
     then throw "programs.supervisord.programs.${programName}.environment: newlines are not allowed in supervisord environment values"
-    else escapeIniPercent entry;
+    else entry;
 
   mkDepReadinessCmds = depName: let
     dep = cfg.programs.${depName} or null;
@@ -98,11 +94,36 @@
 
   wrapCommandIfNeeded = name: attrs: rawCmd: let
     waitSteps = concatLists (map mkDepReadinessCmds attrs.depends_on);
+    envFilesList =
+      if (attrs.envFiles or null) == null
+      then []
+      else attrs.envFiles;
     policy = attrs.restartPolicy;
-    needsWrapper = waitSteps != [] || policy != null;
+    needsWrapper = waitSteps != [] || policy != null || envFilesList != [];
     wrapper = pkgs.writeShellScript "supervisord-wrap-${name}" ''
+      ${optionalString (envFilesList != [] || waitSteps != []) ''
+        set -e
+      ''}
+      ${optionalString (envFilesList != []) ''
+        ${concatMapStringsSep "\n" (f: ''
+            __chips_env_file=${escapeShellArg (toString f)}
+            if [[ "$__chips_env_file" != */* ]]; then
+              __chips_env_file="./$__chips_env_file"
+            fi
+            if [ -f "$__chips_env_file" ]; then
+              set -a
+              source "$__chips_env_file"
+              set +a
+            fi
+          '')
+          envFilesList}
+        unset __chips_env_file
+      ''}
       ${optionalString (waitSteps != []) ''
         ${concatStringsSep "\n" waitSteps}
+      ''}
+      ${optionalString ((envFilesList != [] || waitSteps != []) && policy != null) ''
+        set +e
       ''}
       ${
         if policy != null
@@ -171,7 +192,7 @@
     programAttrs
     // {
       command = commandStr;
-      environment = (map escapeIniPercent cfg.programEnvironment) ++ envList;
+      environment = cfg.programEnvironment ++ envList;
     };
 
   programEntry = name: attrs: let
@@ -182,7 +203,7 @@
   '';
 
   programAttrFilter = n: v:
-    if elem n ["readiness" "restartPolicy"]
+    if elem n ["readiness" "restartPolicy" "envFiles"]
     then false
     else if v == null
     then false
@@ -321,6 +342,7 @@
             ])
           );
           default = [];
+          description = "Optional environment files sourced before starting the program. Absent files are skipped cleanly; present files that exit non-zero abort startup.";
         };
         depends_on = mkOption {
           type = listOf str;

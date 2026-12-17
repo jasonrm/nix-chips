@@ -4,8 +4,13 @@
   config,
   ...
 }: let
-  inherit (lib) concatMap concatStringsSep escapeShellArg escapeShellArgs filter hasInfix hasPrefix length mapAttrsToList mkDefault mkEnableOption mkIf mkMerge mkOption optional optionalString optionals pipe sort types unique;
+  inherit (lib) all concatMap concatStringsSep escapeShellArg escapeShellArgs filter hasInfix hasPrefix length mapAttrsToList mkDefault mkEnableOption mkIf mkMerge mkOption optional optionalString optionals pipe sort types unique;
   cfg = config.programs.lego;
+
+  isValidDomain = d:
+    !(hasInfix "/" d)
+    && !(hasInfix ".." d)
+    && builtins.match "^(\\*\\.)?[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$" d != null;
 
   managedDomains = concatLists:
     concatLists (
@@ -225,8 +230,7 @@
           fi
 
           if [ "$changed" -ne 0 ]; then
-            true
-            ${cfg.runHooks}
+            ${pkgs.bash}/bin/bash -euo pipefail -c ${escapeShellArg cfg.runHooks} || return $?
           fi
         }
 
@@ -338,6 +342,10 @@ in {
         {
           assertion = !(cfg.enable && cfg.envFile != null && (hasPrefix "/nix/store/" cfg.envFile || hasInfix "/nix/store/" cfg.envFile));
           message = "programs.lego.envFile must be a runtime path string, not a /nix/store path: ${toString cfg.envFile}";
+        }
+        {
+          assertion = !cfg.enable || all isValidDomain domains;
+          message = "programs.lego: invalid domain entry (must be valid DNS/wildcard-DNS name without '/' or '..'): ${concatStringsSep ", " (filter (d: !(isValidDomain d)) domains)}";
         }
       ];
     }

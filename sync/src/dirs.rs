@@ -1,6 +1,7 @@
 use crate::error::{Result, SyncError};
 use crate::safety::{
-    collect_protected_roots, ensure_dir_no_symlink_escape, parse_octal_mode, path_within,
+    absolutize, canonical_with_missing_tail, check_not_protected, collect_protected_roots,
+    ensure_dir_no_symlink_escape, parse_octal_mode, reject_dangling_symlink_in_path,
 };
 use serde::Deserialize;
 use std::fs;
@@ -39,6 +40,23 @@ pub fn run(manifest_path: &Path) -> Result<()> {
 pub fn run_manifest(manifest: &DirsManifest) -> Result<()> {
     let protected = collect_protected_roots(&manifest.protected_roots);
     let explicit_root = manifest.root.as_deref().map(PathBuf::from);
+    if let Some(ref root_path) = explicit_root
+        && !root_path.as_os_str().is_empty()
+    {
+        reject_dangling_symlink_in_path(root_path)?;
+        let canon_root = canonical_with_missing_tail(root_path)?;
+        match fs::metadata(&canon_root) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(SyncError::new(format!(
+                    "dirs root {} exists and is not a directory",
+                    canon_root.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
     let cwd = std::env::current_dir()?;
 
     for entry in &manifest.directories {
@@ -58,15 +76,16 @@ pub fn run_manifest(manifest: &DirsManifest) -> Result<()> {
             None
         };
 
-        for prot in &protected {
-            if path_within(raw_path, prot)? {
-                return Err(SyncError::new(format!(
-                    "Refusing to create directory {} inside protected root {}",
-                    raw_path.display(),
-                    prot.display()
-                )));
-            }
+        let abs_raw = absolutize(raw_path)?;
+        check_not_protected(&abs_raw, &protected)?;
+        if let Some(p) = abs_raw.parent() {
+            reject_dangling_symlink_in_path(p)?;
         }
+        let resolved_dir = match (abs_raw.parent(), abs_raw.file_name()) {
+            (Some(p), Some(leaf)) => canonical_with_missing_tail(p)?.join(leaf),
+            _ => canonical_with_missing_tail(&abs_raw)?,
+        };
+        check_not_protected(&resolved_dir, &protected)?;
 
         ensure_dir_no_symlink_escape(raw_path, effective_root)?;
 
@@ -100,9 +119,17 @@ pub fn run_manifest(manifest: &DirsManifest) -> Result<()> {
             }
         }
 
-        fs::create_dir_all(raw_path)?;
-        ensure_dir_no_symlink_escape(raw_path, effective_root)?;
-        fs::set_permissions(raw_path, fs::Permissions::from_mode(mode))?;
+        if let Ok(meta) = fs::symlink_metadata(&resolved_dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(SyncError::new(format!(
+                "Refusing symlinked directory at {}",
+                resolved_dir.display()
+            )));
+        }
+        fs::create_dir_all(&resolved_dir)?;
+        ensure_dir_no_symlink_escape(&resolved_dir, effective_root)?;
+        fs::set_permissions(&resolved_dir, fs::Permissions::from_mode(mode))?;
     }
     Ok(())
 }

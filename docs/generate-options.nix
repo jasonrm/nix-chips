@@ -75,9 +75,73 @@
     then "nixpkgs/" + lib.removePrefix (nixpkgsRoot + "/") declStr
     else declStr;
 
+  isFuncLike = v:
+    builtins.isFunction v
+    || (builtins.isAttrs v && v ? __functor);
+
+  isPkgsLike = v:
+    builtins.isAttrs v
+    && (
+      (v._type or null)
+      == "pkgs"
+      || (v ? stdenv && v ? callPackage)
+      || v ? legacyPackages
+    );
+
+  sanitizeNixValue = depth: rawVal:
+    if isFuncLike rawVal
+    then {
+      _type = "special";
+      kind = "function";
+    }
+    else if lib.isDerivation rawVal
+    then {
+      _type = "special";
+      kind = "derivation";
+      name = rawVal.name or (builtins.baseNameOf (builtins.unsafeDiscardStringContext (toString rawVal)));
+    }
+    else if isPkgsLike rawVal
+    then {
+      _type = "special";
+      kind = "complex";
+    }
+    else if builtins.isPath rawVal
+    then builtins.unsafeDiscardStringContext (toString rawVal)
+    else if builtins.isList rawVal
+    then
+      if depth > 8
+      then {
+        _type = "special";
+        kind = "complex";
+      }
+      else map (sanitizeNixValue (depth + 1)) rawVal
+    else if builtins.isAttrs rawVal
+    then
+      if depth > 8
+      then {
+        _type = "special";
+        kind = "complex";
+      }
+      else
+        lib.mapAttrs (
+          _: v: let
+            t = builtins.tryEval (sanitizeNixValue (depth + 1) v);
+          in
+            if t.success
+            then t.value
+            else {
+              _type = "special";
+              kind = "error";
+            }
+        )
+        rawVal
+    else if builtins.isString rawVal
+    then builtins.unsafeDiscardStringContext rawVal
+    else rawVal;
+
   serializeNixValue = rawVal: let
     tried = builtins.tryEval (
-      if builtins.isFunction rawVal
+      if isFuncLike rawVal
       then {
         ok = true;
         special = true;
@@ -96,8 +160,18 @@
           name = rawVal.name or (builtins.baseNameOf (builtins.unsafeDiscardStringContext (toString rawVal)));
         };
       }
+      else if isPkgsLike rawVal
+      then {
+        ok = true;
+        special = true;
+        value = {
+          _type = "special";
+          kind = "complex";
+        };
+      }
       else let
-        j = builtins.tryEval (builtins.toJSON rawVal);
+        sanitized = sanitizeNixValue 0 rawVal;
+        j = builtins.tryEval (builtins.toJSON sanitized);
       in
         if j.success
         then {
@@ -128,10 +202,7 @@
 
   safeGetDefaultText = fullName: opt: let
     tried = builtins.tryEval (
-      # Wave 0 modules/chips/services/tomcat.nix:281 references an undefined `literalExpression`
-      if fullName == "services.tomcat.webapps"
-      then {ok = false;}
-      else if opt ? defaultText
+      if opt ? defaultText
       then serializeNixValue opt.defaultText
       else {ok = false;}
     );

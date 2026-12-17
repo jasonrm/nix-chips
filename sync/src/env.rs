@@ -1,10 +1,12 @@
 use crate::error::{Result, SyncError};
 use crate::safety::{
     atomic_write_file, canonical_with_missing_tail, ensure_mode_if_needed, parse_octal_mode,
+    reject_dangling_symlink_in_path, validate_file_destination_shape,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Deserialize)]
@@ -165,23 +167,64 @@ pub fn run_compose(manifest_path: &Path) -> Result<()> {
 pub fn compose_manifest(manifest: &EnvComposeManifest) -> Result<()> {
     let mut canon_dests: HashSet<PathBuf> = HashSet::new();
     let mut canon_inputs: HashSet<PathBuf> = HashSet::new();
+    let mut dest_dev_inos: HashSet<(u64, u64)> = HashSet::new();
+    let mut input_dev_inos: HashSet<(u64, u64)> = HashSet::new();
 
     for proj in &manifest.projections {
-        let cd = canonical_with_missing_tail(Path::new(&proj.dest))?;
-        if !canon_dests.insert(cd) {
+        let raw_dest = Path::new(&proj.dest);
+        validate_file_destination_shape(raw_dest)?;
+        if let Some(parent) = raw_dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            reject_dangling_symlink_in_path(parent)?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(raw_dest)
+            && meta.file_type().is_symlink()
+        {
+            return Err(SyncError::new(format!(
+                "Refusing symlink destination: {}",
+                raw_dest.display()
+            )));
+        }
+        let cd = canonical_with_missing_tail(raw_dest)?;
+        if !canon_dests.insert(cd.clone()) {
             return Err(SyncError::new(
                 "Projection destinations must be unique and must not overwrite inputs",
             ));
         }
+        if let Ok(meta) = fs::symlink_metadata(&cd) {
+            if !meta.file_type().is_file() {
+                return Err(SyncError::new(format!(
+                    "Refusing non-regular destination: {}",
+                    raw_dest.display()
+                )));
+            }
+            if !dest_dev_inos.insert((meta.dev(), meta.ino())) {
+                return Err(SyncError::new(
+                    "Projection destinations must be unique and must not overwrite inputs",
+                ));
+            }
+        }
+
         if let Some(base) = &proj.base_path {
-            canon_inputs.insert(canonical_with_missing_tail(Path::new(base))?);
+            let base_cd = canonical_with_missing_tail(Path::new(base))?;
+            if let Ok(meta) = fs::metadata(&base_cd) {
+                input_dev_inos.insert((meta.dev(), meta.ino()));
+            }
+            canon_inputs.insert(base_cd);
         }
         for binding in proj.bindings.values() {
-            canon_inputs.insert(canonical_with_missing_tail(Path::new(&binding.source))?);
+            let src_cd = canonical_with_missing_tail(Path::new(&binding.source))?;
+            if let Ok(meta) = fs::metadata(&src_cd) {
+                input_dev_inos.insert((meta.dev(), meta.ino()));
+            }
+            canon_inputs.insert(src_cd);
         }
     }
 
-    if canon_dests.iter().any(|d| canon_inputs.contains(d)) {
+    if canon_dests.iter().any(|d| canon_inputs.contains(d))
+        || dest_dev_inos.iter().any(|id| input_dev_inos.contains(id))
+    {
         return Err(SyncError::new(
             "Projection destinations must be unique and must not overwrite inputs",
         ));
@@ -307,6 +350,7 @@ pub fn compose_manifest(manifest: &EnvComposeManifest) -> Result<()> {
 }
 
 fn write_private_env(dest: &Path, content: &[u8], mode: u32) -> Result<()> {
+    validate_file_destination_shape(dest)?;
     match fs::symlink_metadata(dest) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -332,13 +376,35 @@ fn write_private_env(dest: &Path, content: &[u8], mode: u32) -> Result<()> {
         Err(err) => return Err(err.into()),
     }
 
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-    }
+    ensure_private_parent_dir(dest)?;
 
     atomic_write_file(dest, content, mode)
+}
+
+fn ensure_private_parent_dir(dest: &Path) -> Result<()> {
+    let Some(raw_parent) = dest.parent() else {
+        return Ok(());
+    };
+    if raw_parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    reject_dangling_symlink_in_path(raw_parent)?;
+    let canon_parent = canonical_with_missing_tail(raw_parent)?;
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut cur = canon_parent.as_path();
+    while !cur.exists() {
+        missing.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        fs::create_dir(&dir)?;
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 pub fn run_check(manifest_path: &Path) -> Result<()> {

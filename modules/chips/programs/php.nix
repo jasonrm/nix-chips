@@ -4,23 +4,242 @@
   config,
   ...
 }: let
-  inherit (lib) concatMap concatStringsSep elem escapeShellArg foldl' mapAttrs mapAttrsToList mkDefault mkEnableOption mkIf mkMerge mkOption optional optionalString types;
+  inherit (lib) attrNames concatMap concatMapStringsSep concatStringsSep elem escapeShellArg filter filterAttrs foldl' hasInfix hasPrefix head mapAttrs mapAttrsToList mkDefault mkEnableOption mkIf mkMerge mkOption mkOverride optional optionalAttrs optionalString replaceStrings splitString toLower types;
   inherit (pkgs.writers) writeBashBin;
 
   cfg = config.programs.php;
 
-  builtPhpEnv = cfg.pkg.buildEnv {
-    inherit (cfg) extraConfig extensions;
-  };
+  envValueToStr = v:
+    if builtins.isBool v
+    then
+      (
+        if v
+        then "yes"
+        else "no"
+      )
+    else toString v;
+
+  isValidEnvKey = k: builtins.match "^[A-Za-z_][A-Za-z0-9_]*$" k != null;
+  reservedEnvKeys = ["CHIPS_PHP_UNSET_KEYS" "CHIPS_CLI_PHP_UNSET_KEYS"];
+  invalidPhpEnvKeys = filter (k: !(isValidEnvKey k)) (attrNames cfg.phpEnv);
+  reservedPhpEnvKeys = filter (k: elem k reservedEnvKeys) (attrNames cfg.phpEnv);
 
   sharedEnv = config.services.php.sharedEnv or {};
+  effectiveSharedEnv = filterAttrs (k: _: !(cfg.phpEnv ? ${k} && envValueToStr cfg.phpEnv.${k} == "")) sharedEnv;
+  nonEmptyPhpEnv = filterAttrs (_: v: envValueToStr v != "") cfg.phpEnv;
   cliEnvVars = sharedEnv // cfg.phpEnv;
-  cliEnvExports = concatStringsSep "\n" (mapAttrsToList (k: v: "export ${k}=${escapeShellArg v}") cliEnvVars);
+  cliUnsetKeys = filter isValidEnvKey (attrNames (filterAttrs (_: v: envValueToStr v == "") cliEnvVars));
+  cliEnvExports = concatStringsSep "\n" (
+    (mapAttrsToList (
+        k: v: let
+          sv = envValueToStr v;
+        in
+          if sv == ""
+          then "unset ${k}"
+          else "export ${k}=${escapeShellArg sv}"
+      )
+      (filterAttrs (k: _: isValidEnvKey k) cliEnvVars))
+    ++ optional (!(cliEnvVars ? CHIPS_CLI_PHP_UNSET_KEYS)) (
+      if cliUnsetKeys != []
+      then "export CHIPS_CLI_PHP_UNSET_KEYS=${escapeShellArg (concatStringsSep "," cliUnsetKeys)}"
+      else "unset CHIPS_CLI_PHP_UNSET_KEYS"
+    )
+  );
 
-  chipsSyncCmd =
-    if pkgs ? chips-sync
-    then "${pkgs.chips-sync}/bin/chips-sync"
-    else "chips-sync";
+  escapePhpSingle = s: replaceStrings ["\\" "'"] ["\\\\" "\\'"] s;
+
+  parseAutoPrependValue = line: rawRhs:
+    if hasPrefix "\"" rawRhs
+    then let
+      m = builtins.match "^\"([^\"]*)\"[[:space:]]*(;.*)?$" rawRhs;
+    in
+      if m == null
+      then throw "Invalid quoted auto_prepend_file directive in php.ini: ${line}"
+      else {
+        value = head m;
+        expandEnv = true;
+      }
+    else if hasPrefix "'" rawRhs
+    then let
+      m = builtins.match "^'([^']*)'[[:space:]]*(;.*)?$" rawRhs;
+    in
+      if m == null
+      then throw "Invalid quoted auto_prepend_file directive in php.ini: ${line}"
+      else {
+        value = head m;
+        expandEnv = false;
+      }
+    else let
+      beforeComment = head (builtins.match "^([^;]*)(;.*)?$" rawRhs);
+      trimmedMatch = builtins.match "^[[:space:]]*(.*[^[:space:]])[[:space:]]*$" beforeComment;
+      val =
+        if trimmedMatch == null
+        then ""
+        else head trimmedMatch;
+    in
+      if hasInfix "\"" val || hasInfix "'" val
+      then throw "Invalid auto_prepend_file directive in php.ini: ${line}"
+      else {
+        value = val;
+        expandEnv = true;
+      };
+
+  extractAutoPrepend = iniText: let
+    iniLines = splitString "\n" iniText;
+    trim = s: let
+      m = builtins.match "^[[:space:]]*(.*[^[:space:]])[[:space:]]*$" s;
+    in
+      if m == null
+      then ""
+      else head m;
+    step = state: line: let
+      secMatch = builtins.match "^[[:space:]]*\\[([^][]+)][[:space:]]*(;.*)?$" line;
+      prepMatch =
+        if state.inGlobal
+        then builtins.match "^[[:space:]]*auto_prepend_file[[:space:]]*=[[:space:]]*(.*)$" line
+        else null;
+    in
+      if secMatch != null
+      then let
+        secName = toLower (trim (head secMatch));
+        isScopedSection = builtins.match "^(path|host)[[:space:]]*=.*$" secName != null;
+      in
+        state
+        // {
+          inGlobal = !isScopedSection;
+          strippedLines = state.strippedLines ++ [line];
+        }
+      else if prepMatch != null
+      then let
+        parsed = parseAutoPrependValue line (head prepMatch);
+      in
+        state
+        // {
+          prependCount = state.prependCount + 1;
+          prependFiles =
+            if parsed.value == "" || toLower parsed.value == "none"
+            then []
+            else [
+              {
+                path = parsed.value;
+                inherit (parsed) expandEnv;
+              }
+            ];
+        }
+      else
+        state
+        // {
+          strippedLines = state.strippedLines ++ [line];
+        };
+    res =
+      foldl' step {
+        inGlobal = true;
+        prependCount = 0;
+        prependFiles = [];
+        strippedLines = [];
+      }
+      iniLines;
+  in {
+    inherit (res) prependFiles;
+    hasSingleNativePrepend = res.prependCount == 1 && res.prependFiles != [];
+    strippedConfig = concatStringsSep "\n" res.strippedLines;
+  };
+
+  sharedEnvPrepend = pkgs.writeText "chips-cli-php-shared-env.php" ''
+    <?php
+    (function () {
+    $unsetRaw = getenv('CHIPS_CLI_PHP_UNSET_KEYS', true);
+    if ($unsetRaw === false || $unsetRaw === ''') {
+        $unsetRaw = $_ENV['CHIPS_CLI_PHP_UNSET_KEYS'] ?? $_SERVER['CHIPS_CLI_PHP_UNSET_KEYS'] ?? ''';
+    }
+    $unsetKeys = [];
+    if ($unsetRaw !== ''') {
+        foreach (explode(',', $unsetRaw) as $__chips_uk) {
+            if ($__chips_uk !== ''' && preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $__chips_uk) === 1) {
+                $unsetKeys[$__chips_uk] = true;
+                putenv($__chips_uk);
+                unset($_ENV[$__chips_uk], $_SERVER[$__chips_uk]);
+            }
+        }
+    }
+    ${concatStringsSep "\n" (
+      mapAttrsToList (k: v: let
+        ek = escapePhpSingle k;
+        ev = escapePhpSingle v;
+      in ''
+        if (!isset($unsetKeys['${ek}'])) {
+            $val = getenv('${ek}', true);
+            $resolved = ($val !== false) ? $val : '${ev}';
+            if (!isset($_ENV['${ek}'])) {
+                $_ENV['${ek}'] = $resolved;
+            }
+            if (!isset($_SERVER['${ek}'])) {
+                $_SERVER['${ek}'] = $resolved;
+            }
+            if ($val === false) {
+                putenv('${ek}=${ev}');
+            }
+        }
+      '')
+      effectiveSharedEnv
+    )}
+    })();
+  '';
+
+  renderPhpPrependRequire = entry:
+    if entry.expandEnv && builtins.match ".*\\$\\{[A-Za-z_][A-Za-z0-9_]*\\}.*" entry.path != null
+    then ''
+      require_once ((static function (): string {
+          return preg_replace_callback('/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/', static function (array $m): string {
+              if ($m[1] === 'CHIPS_PHP_UNSET_KEYS' || $m[1] === 'CHIPS_CLI_PHP_UNSET_KEYS') {
+                  return $m[0];
+              }
+              $v = getenv($m[1], true);
+              return $v === false ? $m[0] : $v;
+          }, '${escapePhpSingle entry.path}');
+      })());
+    ''
+    else "require_once '${escapePhpSingle entry.path}';";
+
+  mkCombinedPrepend = tag: prependFiles:
+    pkgs.writeText "chips-cli-php-prepend-${tag}.php" ''
+      <?php
+      ${optionalString (sharedEnv != {} || cliUnsetKeys != []) "require_once '${escapePhpSingle "${sharedEnvPrepend}"}';"}
+      ${concatMapStringsSep "\n" renderPhpPrependRequire prependFiles}
+    '';
+
+  mkPhpEnv = tag: rawExtraConfig: extensions: let
+    extracted = extractAutoPrepend rawExtraConfig;
+    hasReservedPrependEnvRef =
+      builtins.any (
+        entry:
+          entry.expandEnv
+          && (
+            hasInfix "\${CHIPS_PHP_UNSET_KEYS}" entry.path
+            || hasInfix "\${CHIPS_CLI_PHP_UNSET_KEYS}" entry.path
+          )
+      )
+      extracted.prependFiles;
+    needSharedPrepend = sharedEnv != {} || cliUnsetKeys != [] || hasReservedPrependEnvRef;
+    useNativePrepend = !needSharedPrepend && extracted.hasSingleNativePrepend;
+    effectiveExtraConfig =
+      if useNativePrepend
+      then rawExtraConfig
+      else if !needSharedPrepend && extracted.prependFiles == []
+      then extracted.strippedConfig
+      else ''
+        auto_prepend_file=${mkCombinedPrepend tag extracted.prependFiles}
+        ${extracted.strippedConfig}
+      '';
+  in
+    cfg.pkg.buildEnv {
+      inherit extensions;
+      extraConfig = effectiveExtraConfig;
+    };
+
+  builtPhpEnv = mkPhpEnv "default" cfg.extraConfig cfg.extensions;
+
+  chipsSyncCmd = "${pkgs.chips-sync or (pkgs.callPackage ../../../sync {})}/bin/chips-sync";
 
   wdPrefix =
     if cfg.workingDirectory != null
@@ -175,29 +394,23 @@
 
   extendExtensions = baseFn: additional: {...} @ args: (baseFn args) ++ additional;
 
-  phpDebugEnv = cfg.pkg.buildEnv {
-    extraConfig = ''
-      ${cfg.extraConfig}
+  phpDebugEnv = mkPhpEnv "xdebug" ''
+    ${cfg.extraConfig}
 
-      # xdebug
-      xdebug.mode=debug
-      xdebug.start_with_request=yes
-      ${cfg.xdebug.extraConfig}
-    '';
-    extensions = extendExtensions cfg.extensions [cfg.pkg.extensions.xdebug];
-  };
-  phpSpxEnv = cfg.pkg.buildEnv {
-    extraConfig = ''
-      ${cfg.extraConfig}
+    # xdebug
+    xdebug.mode=debug
+    xdebug.start_with_request=yes
+    ${cfg.xdebug.extraConfig}
+  '' (extendExtensions cfg.extensions [cfg.pkg.extensions.xdebug]);
+  phpSpxEnv = mkPhpEnv "spx" ''
+    ${cfg.extraConfig}
 
-      # spx
-      spx.http_enabled=1
-      spx.http_key="dev"
-      spx.http_ip_whitelist="${config.project.address}"
-      ${cfg.spx.extraConfig}
-    '';
-    extensions = extendExtensions cfg.extensions [cfg.pkg.extensions.spx];
-  };
+    # spx
+    spx.http_enabled=1
+    spx.http_key="dev"
+    spx.http_ip_whitelist="${config.project.address}"
+    ${cfg.spx.extraConfig}
+  '' (extendExtensions cfg.extensions [cfg.pkg.extensions.spx]);
 
   flamegraph = writeBashBin "flamegraph-php" ''
     ${cfg.pkg}/bin/php ${pkgs.flamegraph.src}/stackcollapse-xdebug.php "$1" | ${pkgs.flamegraph}/bin/flamegraph.pl > "$2"
@@ -254,7 +467,7 @@ in {
     };
 
     phpEnv = mkOption {
-      type = attrsOf str;
+      type = attrsOf (oneOf [str int bool]);
       default = {};
       description = "Environment variables exported to devShell.env and CLI PHP wrappers (merged on top of services.php.sharedEnv).";
     };
@@ -326,8 +539,22 @@ in {
 
   config = mkIf cfg.enable (mkMerge [
     {
+      assertions = [
+        {
+          assertion = invalidPhpEnvKeys == [];
+          message = "programs.php.phpEnv keys must match ^[A-Za-z_][A-Za-z0-9_]*$: ${concatStringsSep ", " invalidPhpEnvKeys}";
+        }
+        {
+          assertion = reservedPhpEnvKeys == [];
+          message = "programs.php.phpEnv must not set reserved internal key(s): ${concatStringsSep ", " reservedPhpEnvKeys}";
+        }
+      ];
       devShell = {
-        env = mapAttrs (_: mkDefault) cliEnvVars;
+        env =
+          (mapAttrs (_: v: mkOverride 900 (envValueToStr v)) nonEmptyPhpEnv)
+          // optionalAttrs (cliUnsetKeys != [] && !(cfg.phpEnv ? CHIPS_CLI_PHP_UNSET_KEYS)) {
+            CHIPS_CLI_PHP_UNSET_KEYS = mkOverride 900 (concatStringsSep "," cliUnsetKeys);
+          };
         pathAdditions = [
           (
             if cfg.workingDirectory != null
@@ -362,6 +589,14 @@ in {
                 fi
               fi
             '';
+          };
+          php-unset-env = mkIf (cliUnsetKeys != [] || !(cfg.phpEnv ? CHIPS_CLI_PHP_UNSET_KEYS)) {
+            phase = "activate";
+            when = "always";
+            script =
+              if cliUnsetKeys != []
+              then concatMapStringsSep "\n" (k: "unset ${k}") cliUnsetKeys
+              else "unset CHIPS_CLI_PHP_UNSET_KEYS";
           };
         };
       };

@@ -1,8 +1,9 @@
 use crate::error::{Result, SyncError};
 use crate::safety::{
-    absolutize, atomic_write_file, canonical_with_missing_tail, check_not_protected,
-    collect_protected_roots, ensure_mode_if_needed, ensure_parent_within_root, parse_octal_mode,
-    sha256_hex, validate_relative_path,
+    atomic_write_file, canonical_with_missing_tail, check_not_protected, collect_protected_roots,
+    ensure_dir_no_symlink_escape, ensure_mode_if_needed, ensure_parent_within_root,
+    parse_octal_mode, reject_dangling_symlink_in_path, sha256_hex, validate_file_destination_shape,
+    validate_relative_path,
 };
 use crate::shims::atomic_symlink;
 use fs2::FileExt;
@@ -127,8 +128,35 @@ pub fn run(manifest_path: &Path, extra_protected_roots: &[String]) -> Result<()>
 
 pub fn run_manifest(manifest: &FilesManifest) -> Result<()> {
     let protected = collect_protected_roots(&manifest.protected_roots);
-    let data_dir = absolutize(Path::new(&manifest.data_dir))?;
+    let raw_data_dir = Path::new(&manifest.data_dir);
+    reject_dangling_symlink_in_path(raw_data_dir)?;
+    check_not_protected(raw_data_dir, &protected)?;
+    let data_dir = canonical_with_missing_tail(raw_data_dir)?;
     check_not_protected(&data_dir, &protected)?;
+
+    let project_base = match &manifest.project_dir {
+        Some(p) if !p.is_empty() && p != "/dev/null" => {
+            let raw_proj = Path::new(p);
+            reject_dangling_symlink_in_path(raw_proj)?;
+            check_not_protected(raw_proj, &protected)?;
+            let proj = canonical_with_missing_tail(raw_proj)?;
+            match fs::metadata(&proj) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(SyncError::new(format!(
+                        "projectDir {} exists and is not a directory",
+                        proj.display()
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            check_not_protected(&proj, &protected)?;
+            proj
+        }
+        _ => canonical_with_missing_tail(&std::env::current_dir()?)?,
+    };
+
     fs::create_dir_all(&data_dir)?;
 
     let lock_path = data_dir.join(".chips-sync.lock");
@@ -139,11 +167,6 @@ pub fn run_manifest(manifest: &FilesManifest) -> Result<()> {
         .truncate(false)
         .open(&lock_path)?;
     lock_file.lock_exclusive()?;
-
-    let project_base = match &manifest.project_dir {
-        Some(p) if !p.is_empty() && p != "/dev/null" => absolutize(Path::new(p))?,
-        _ => std::env::current_dir()?,
-    };
 
     let mut failures: Vec<String> = Vec::new();
     for entry in &manifest.entries {
@@ -173,7 +196,14 @@ fn process_entry(
     data_dir: &Path,
     protected: &[PathBuf],
 ) -> Result<()> {
+    if entry.name.contains('\\') {
+        return Err(SyncError::new(format!(
+            "Invalid relative path (contains backslash): {:?}",
+            entry.name
+        )));
+    }
     validate_relative_path(&entry.name, false)?;
+    validate_file_destination_shape(Path::new(&entry.name))?;
     if entry.targets.is_empty() {
         return Err(SyncError::new("targets cannot be empty"));
     }
@@ -189,16 +219,42 @@ fn process_entry(
     };
 
     for target in &entry.targets {
+        if target.contains('\\') {
+            return Err(SyncError::new(format!(
+                "Invalid target path (contains backslash): {:?}",
+                target
+            )));
+        }
         validate_relative_path(target, true)?;
-        let target_root = if target == "." {
-            base_root.to_path_buf()
-        } else {
-            base_root.join(target)
-        };
+        let target_root = validate_target_root(base_root, target, protected)?;
 
-        let dest = target_root.join(&entry.name);
+        let raw_dest = target_root.join(&entry.name);
+        if entry.strategy != Strategy::DirSync {
+            validate_file_destination_shape(&raw_dest)?;
+        }
+        check_not_protected(&raw_dest, protected)?;
+        ensure_parent_within_root(&raw_dest, base_root)?;
+        ensure_parent_within_root(&raw_dest, &target_root)?;
+
+        let raw_parent = raw_dest.parent().ok_or_else(|| {
+            SyncError::new(format!(
+                "Destination {} has no parent directory",
+                raw_dest.display()
+            ))
+        })?;
+        let leaf = raw_dest.file_name().ok_or_else(|| {
+            SyncError::new(format!(
+                "Destination {} has no file name",
+                raw_dest.display()
+            ))
+        })?;
+        reject_dangling_symlink_in_path(raw_parent)?;
+        let resolved_parent = canonical_with_missing_tail(raw_parent)?;
+        let dest = resolved_parent.join(leaf);
+        if entry.strategy != Strategy::DirSync {
+            validate_file_destination_shape(&dest)?;
+        }
         check_not_protected(&dest, protected)?;
-        ensure_parent_within_root(&dest, &target_root)?;
 
         let rel_key = if target == "." {
             entry.name.clone()
@@ -209,7 +265,7 @@ fn process_entry(
         match entry.strategy {
             Strategy::Symlink => {
                 let src = require_source_path(entry)?;
-                sync_symlink(&src, &dest, &rel_key, data_dir, entry.backup)?;
+                sync_symlink(&src, &dest, &rel_key, data_dir, entry.backup, protected)?;
             }
             Strategy::Copy => {
                 let src = require_source_path(entry)?;
@@ -227,6 +283,7 @@ fn process_entry(
                     data_dir,
                     entry.backup,
                     true,
+                    protected,
                 )?;
             }
             Strategy::Merge => {
@@ -234,7 +291,7 @@ fn process_entry(
                 let src_bytes = fs::read(&src).map_err(|e| {
                     SyncError::new(format!("Failed to read source {}: {}", src.display(), e))
                 })?;
-                let existing_bytes = read_existing_for_merge(&dest)?;
+                let existing_bytes = read_existing_for_merge(&dest, base_root, protected)?;
                 let merged = merge_content(entry.format, existing_bytes.as_deref(), &src_bytes)?;
                 let target_mode = mode_override.unwrap_or(0o644);
                 write_regular_managed(
@@ -246,6 +303,7 @@ fn process_entry(
                     data_dir,
                     entry.backup,
                     true,
+                    protected,
                 )?;
             }
             Strategy::JsonPatch => {
@@ -258,7 +316,7 @@ fn process_entry(
                         "jsonPatch strategy only supports raw/json/jsonc format",
                     ));
                 }
-                let existing_bytes = read_existing_for_merge(&dest)?;
+                let existing_bytes = read_existing_for_merge(&dest, base_root, protected)?;
                 let patched = apply_json_patch(existing_bytes.as_deref(), patch)?;
                 let target_mode = mode_override.unwrap_or(0o644);
                 write_regular_managed(
@@ -270,6 +328,7 @@ fn process_entry(
                     data_dir,
                     entry.backup,
                     false,
+                    protected,
                 )?;
             }
             Strategy::DirSync => {
@@ -277,6 +336,7 @@ fn process_entry(
                 sync_directory(
                     &src,
                     &dest,
+                    base_root,
                     &target_root,
                     data_dir,
                     mode_override,
@@ -311,7 +371,72 @@ fn default_mode_from_source(src: &Path) -> u32 {
     0o644
 }
 
-fn read_existing_for_merge(dest: &Path) -> Result<Option<Vec<u8>>> {
+fn validate_target_root(
+    base_root: &Path,
+    target: &str,
+    protected: &[PathBuf],
+) -> Result<PathBuf> {
+    if target == "." {
+        check_not_protected(base_root, protected)?;
+        return Ok(base_root.to_path_buf());
+    }
+
+    let canon_base = canonical_with_missing_tail(base_root)?;
+    let mut cur = base_root.to_path_buf();
+    for comp in target.split('/') {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            let canon_resolved = match fs::canonicalize(&cur) {
+                Ok(c) => c,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let target_path = fs::read_link(&cur)?;
+                    let resolved = if target_path.is_absolute() {
+                        target_path
+                    } else {
+                        cur.parent().unwrap_or(base_root).join(target_path)
+                    };
+                    canonical_with_missing_tail(&resolved)?
+                }
+                Err(err) => {
+                    return Err(SyncError::new(format!(
+                        "Failed to resolve symlinked target component {}: {}",
+                        cur.display(),
+                        err
+                    )));
+                }
+            };
+            if !canon_resolved.starts_with(&canon_base) {
+                return Err(SyncError::new(format!(
+                    "Target escape rejected: symlinked component {} resolves to {}, outside base root {}",
+                    cur.display(),
+                    canon_resolved.display(),
+                    canon_base.display()
+                )));
+            }
+        }
+    }
+
+    let target_root = base_root.join(target);
+    check_not_protected(&target_root, protected)?;
+    let canon_target = canonical_with_missing_tail(&target_root)?;
+    if !canon_target.starts_with(&canon_base) {
+        return Err(SyncError::new(format!(
+            "Target escape rejected: target {} resolves to {}, outside base root {}",
+            target_root.display(),
+            canon_target.display(),
+            canon_base.display()
+        )));
+    }
+    Ok(target_root)
+}
+
+fn read_existing_for_merge(
+    dest: &Path,
+    base_root: &Path,
+    protected: &[PathBuf],
+) -> Result<Option<Vec<u8>>> {
     match fs::symlink_metadata(dest) {
         Ok(meta) => {
             if meta.file_type().is_dir() {
@@ -320,14 +445,58 @@ fn read_existing_for_merge(dest: &Path) -> Result<Option<Vec<u8>>> {
                     dest.display()
                 )));
             }
-            match fs::read(dest) {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(err) if meta.file_type().is_symlink() => {
-                    let _ = err;
-                    Ok(None)
+            if meta.file_type().is_symlink() {
+                let canon_base = canonical_with_missing_tail(base_root)?;
+                match fs::canonicalize(dest) {
+                    Ok(canon_target) => {
+                        check_not_protected(&canon_target, protected)?;
+                        if !canon_target.starts_with(&canon_base) {
+                            return Err(SyncError::new(format!(
+                                "Symlink escape rejected: destination {} resolves to {}, outside base root {}",
+                                dest.display(),
+                                canon_target.display(),
+                                canon_base.display()
+                            )));
+                        }
+                        if canon_target.is_dir() {
+                            return Err(SyncError::new(format!(
+                                "Destination {} resolves to directory {}, expected file",
+                                dest.display(),
+                                canon_target.display()
+                            )));
+                        }
+                        let bytes = fs::read(&canon_target)?;
+                        return Ok(Some(bytes));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        let link_target = fs::read_link(dest)?;
+                        let resolved = if link_target.is_absolute() {
+                            link_target
+                        } else {
+                            dest.parent().unwrap_or(base_root).join(link_target)
+                        };
+                        check_not_protected(&resolved, protected)?;
+                        let canon_target = canonical_with_missing_tail(&resolved)?;
+                        if !canon_target.starts_with(&canon_base) {
+                            return Err(SyncError::new(format!(
+                                "Symlink escape rejected: dangling destination {} targets {}, outside base root {}",
+                                dest.display(),
+                                canon_target.display(),
+                                canon_base.display()
+                            )));
+                        }
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        return Err(SyncError::new(format!(
+                            "Failed to resolve symlink destination {}: {}",
+                            dest.display(),
+                            err
+                        )));
+                    }
                 }
-                Err(err) => Err(err.into()),
             }
+            Ok(Some(fs::read(dest)?))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
@@ -339,6 +508,7 @@ fn maybe_backup_regular_file(
     rel_key: &str,
     data_dir: &Path,
     backup: BackupPolicy,
+    protected: &[PathBuf],
 ) -> Result<()> {
     if backup == BackupPolicy::None {
         return Ok(());
@@ -354,6 +524,9 @@ fn maybe_backup_regular_file(
 
     let backup_path = match backup {
         BackupPolicy::DataDir => {
+            let backups_dir = data_dir.join("backups");
+            check_not_protected(&backups_dir, protected)?;
+            ensure_dir_no_symlink_escape(&backups_dir, Some(data_dir))?;
             let sanitized: String = rel_key
                 .chars()
                 .map(|c| {
@@ -364,9 +537,7 @@ fn maybe_backup_regular_file(
                     }
                 })
                 .collect();
-            data_dir
-                .join("backups")
-                .join(format!("{}.{}.bak", sanitized, hash8))
+            backups_dir.join(format!("{}.{}.bak", sanitized, hash8))
         }
         BackupPolicy::Sibling => {
             let file_name = dest
@@ -378,6 +549,7 @@ fn maybe_backup_regular_file(
         BackupPolicy::None => unreachable!(),
     };
 
+    check_not_protected(&backup_path, protected)?;
     atomic_write_file(&backup_path, &existing, 0o600)?;
     Ok(())
 }
@@ -388,6 +560,7 @@ fn sync_symlink(
     rel_key: &str,
     data_dir: &Path,
     backup: BackupPolicy,
+    protected: &[PathBuf],
 ) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(dest) {
         if meta.file_type().is_symlink() {
@@ -402,7 +575,7 @@ fn sync_symlink(
                 dest.display()
             )));
         } else if meta.file_type().is_file() {
-            maybe_backup_regular_file(dest, rel_key, data_dir, backup)?;
+            maybe_backup_regular_file(dest, rel_key, data_dir, backup, protected)?;
         }
     }
     atomic_symlink(src, dest)
@@ -418,6 +591,7 @@ fn write_regular_managed(
     data_dir: &Path,
     backup: BackupPolicy,
     print_diff: bool,
+    protected: &[PathBuf],
 ) -> Result<()> {
     match fs::symlink_metadata(dest) {
         Ok(meta) => {
@@ -440,7 +614,7 @@ fn write_regular_managed(
                 if print_diff {
                     print_unified_diff(dest, &existing, content);
                 }
-                maybe_backup_regular_file(dest, rel_key, data_dir, backup)?;
+                maybe_backup_regular_file(dest, rel_key, data_dir, backup, protected)?;
             }
             // Note: if `meta.file_type().is_symlink()`, we always replace the symlink
             // with a regular writable file even if bytes match.
@@ -807,7 +981,7 @@ pub fn apply_json_patch(existing: Option<&[u8]>, patch: &serde_json::Value) -> R
 fn collect_source_tree(
     root: &Path,
     cur: &Path,
-    prefix: &Path,
+    prefix: &str,
     visited: &mut Vec<(u64, u64)>,
     out: &mut BTreeMap<String, (Vec<u8>, u32)>,
 ) -> Result<()> {
@@ -827,11 +1001,36 @@ fn collect_source_tree(
 
     for entry in entries {
         let name = entry.file_name();
+        let name_str = name.to_str().ok_or_else(|| {
+            SyncError::new(format!(
+                "dirSync source contains non-UTF-8 entry name {:?}",
+                name
+            ))
+        })?;
+        if name_str.is_empty()
+            || name_str == "."
+            || name_str == ".."
+            || name_str.contains('/')
+            || name_str.contains('\\')
+            || name_str.contains('\0')
+        {
+            return Err(SyncError::new(format!(
+                "dirSync source contains unsafe entry name {:?}",
+                name_str
+            )));
+        }
+
         let child_path = entry.path();
-        let rel = prefix.join(&name);
+        let rel_str = if prefix.is_empty() {
+            name_str.to_string()
+        } else {
+            format!("{}/{}", prefix, name_str)
+        };
+        validate_relative_path(&rel_str, false)?;
+
         let target_meta = fs::metadata(&child_path)?;
         if target_meta.is_dir() {
-            collect_source_tree(root, &child_path, &rel, visited, out)?;
+            collect_source_tree(root, &child_path, &rel_str, visited, out)?;
         } else if target_meta.is_file() {
             let bytes = fs::read(&child_path)?;
             let mode = if (target_meta.mode() & 0o111) != 0 {
@@ -839,7 +1038,6 @@ fn collect_source_tree(
             } else {
                 0o644
             };
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
             out.insert(rel_str, (bytes, mode));
         }
     }
@@ -848,9 +1046,11 @@ fn collect_source_tree(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_directory(
     src: &Path,
     dest: &Path,
+    base_root: &Path,
     target_root: &Path,
     data_dir: &Path,
     mode_override: Option<u32>,
@@ -867,53 +1067,199 @@ fn sync_directory(
     }
 
     check_not_protected(dest, protected)?;
+    ensure_parent_within_root(dest, base_root)?;
     ensure_parent_within_root(dest, target_root)?;
 
-    // If `dest` was previously a symlink (e.g. legacy store symlink), remove it and
-    // create a real directory.
-    if let Ok(meta) = fs::symlink_metadata(dest) {
-        if meta.file_type().is_symlink() {
-            fs::remove_file(dest)?;
-        } else if !meta.file_type().is_dir() {
-            return Err(SyncError::new(format!(
-                "dirSync destination {} exists and is not a directory",
-                dest.display()
-            )));
+    let (dest_is_dir, dest_is_symlink) = match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                (false, true)
+            } else if meta.file_type().is_dir() {
+                (true, false)
+            } else {
+                return Err(SyncError::new(format!(
+                    "dirSync destination {} exists and is not a directory",
+                    dest.display()
+                )));
+            }
         }
-    }
-    fs::create_dir_all(dest)?;
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, false),
+        Err(err) => return Err(err.into()),
+    };
 
-    let canon_dest = canonical_with_missing_tail(dest)?;
+    let dest_parent = dest.parent().ok_or_else(|| {
+        SyncError::new(format!(
+            "dirSync destination {} has no parent directory",
+            dest.display()
+        ))
+    })?;
+    let dest_name = dest.file_name().ok_or_else(|| {
+        SyncError::new(format!(
+            "dirSync destination {} has no file name",
+            dest.display()
+        ))
+    })?;
+    reject_dangling_symlink_in_path(dest_parent)?;
+    if !dest_is_symlink {
+        reject_dangling_symlink_in_path(dest)?;
+    }
+    let planned_canon_dest = if dest_is_dir && !dest_is_symlink {
+        canonical_with_missing_tail(dest)?
+    } else {
+        canonical_with_missing_tail(dest_parent)?.join(dest_name)
+    };
+    let canon_base = canonical_with_missing_tail(base_root)?;
     let canon_root = canonical_with_missing_tail(target_root)?;
-    if !canon_dest.starts_with(&canon_root) {
+    if !planned_canon_dest.starts_with(&canon_base) || !planned_canon_dest.starts_with(&canon_root)
+    {
         return Err(SyncError::new(format!(
-            "dirSync destination {} escapes target root {}",
-            canon_dest.display(),
-            canon_root.display()
+            "dirSync destination {} escapes root {}",
+            planned_canon_dest.display(),
+            canon_base.display()
         )));
     }
 
-    let manifest_key = sha256_hex(canon_dest.to_string_lossy().as_bytes());
-    let manifest_path = data_dir
-        .join("manifests")
-        .join(format!("{}.json", manifest_key));
+    let manifest_dir = data_dir.join("manifests");
+    reject_dangling_symlink_in_path(&manifest_dir)?;
+    check_not_protected(&manifest_dir, protected)?;
+    ensure_dir_no_symlink_escape(&manifest_dir, Some(data_dir))?;
+    let canon_data_dir = canonical_with_missing_tail(data_dir)?;
+    let canon_manifest_dir = canonical_with_missing_tail(&manifest_dir)?;
+    if !canon_manifest_dir.starts_with(&canon_data_dir) {
+        return Err(SyncError::new(format!(
+            "dirSync manifest directory {} escapes dataDir {}",
+            canon_manifest_dir.display(),
+            canon_data_dir.display()
+        )));
+    }
 
-    let prev_manifest: DirSyncManifest = if manifest_path.exists() {
+    let manifest_key = sha256_hex(planned_canon_dest.to_string_lossy().as_bytes());
+    let manifest_path = manifest_dir.join(format!("{}.json", manifest_key));
+    check_not_protected(&manifest_path, protected)?;
+    ensure_parent_within_root(&manifest_path, data_dir)?;
+
+    let canon_protected: Vec<PathBuf> = protected
+        .iter()
+        .map(|p| canonical_with_missing_tail(p))
+        .collect::<Result<Vec<_>>>()?;
+    if dest_is_symlink {
+        for prot in &canon_protected {
+            if planned_canon_dest == *prot
+                || planned_canon_dest.starts_with(prot)
+                || prot.starts_with(&planned_canon_dest)
+            {
+                return Err(SyncError::new(format!(
+                    "Refusing to modify protected path {} (matches protected root {})",
+                    planned_canon_dest.display(),
+                    prot.display()
+                )));
+            }
+        }
+    }
+
+    // Collect and validate source tree BEFORE mutating `dest` (including unlinking any symlink).
+    let mut source_files = BTreeMap::new();
+    let mut visited = Vec::new();
+    collect_source_tree(src, src, "", &mut visited, &mut source_files)?;
+
+    for rel_str in source_files.keys() {
+        if rel_str.contains('\\') {
+            return Err(SyncError::new(format!(
+                "dirSync source path contains disallowed backslash: {:?}",
+                rel_str
+            )));
+        }
+        validate_relative_path(rel_str, false)?;
+        let planned_file = planned_canon_dest.join(rel_str);
+        if dest_is_symlink {
+            for prot in &canon_protected {
+                if planned_file == *prot || planned_file.starts_with(prot) || prot.starts_with(&planned_file) {
+                    return Err(SyncError::new(format!(
+                        "Refusing to modify protected path {} (matches protected root {})",
+                        planned_file.display(),
+                        prot.display()
+                    )));
+                }
+            }
+        } else {
+            check_not_protected(&planned_file, protected)?;
+            ensure_parent_within_root(&planned_file, &planned_canon_dest)?;
+            ensure_parent_within_root(&planned_file, base_root)?;
+        }
+    }
+
+    let prev_manifest: DirSyncManifest = if let Ok(meta) = fs::symlink_metadata(&manifest_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(SyncError::new(format!(
+                "Refusing non-regular dirSync manifest at {}",
+                manifest_path.display()
+            )));
+        }
         let raw = fs::read_to_string(&manifest_path)?;
-        serde_json::from_str(&raw).unwrap_or_default()
+        let parsed: DirSyncManifest = serde_json::from_str(&raw).map_err(|e| {
+            SyncError::new(format!(
+                "Corrupted dirSync manifest {}: {}",
+                manifest_path.display(),
+                e
+            ))
+        })?;
+        let manifest_dest_path = Path::new(&parsed.dest);
+        let manifest_dest = if dest_is_symlink
+            && (manifest_dest_path == dest || manifest_dest_path == planned_canon_dest)
+        {
+            planned_canon_dest.clone()
+        } else {
+            canonical_with_missing_tail(manifest_dest_path)?
+        };
+        if parsed.dest.trim().is_empty() || manifest_dest != planned_canon_dest {
+            return Err(SyncError::new(format!(
+                "dirSync manifest {} dest mismatch: expected {}, got {}",
+                manifest_path.display(),
+                planned_canon_dest.display(),
+                parsed.dest
+            )));
+        }
+        for old_rel in parsed.files.keys() {
+            if old_rel.contains('\\') {
+                return Err(SyncError::new(format!(
+                    "dirSync manifest path contains disallowed backslash: {:?}",
+                    old_rel
+                )));
+            }
+            validate_relative_path(old_rel, false)?;
+        }
+        parsed
     } else {
         DirSyncManifest::default()
     };
 
-    let mut source_files = BTreeMap::new();
-    let mut visited = Vec::new();
-    collect_source_tree(src, src, Path::new(""), &mut visited, &mut source_files)?;
+    // Only replace legacy destination symlink / create directory after all validations pass.
+    if let Ok(meta) = fs::symlink_metadata(dest)
+        && meta.file_type().is_symlink()
+    {
+        fs::remove_file(dest)?;
+    }
+    fs::create_dir_all(&planned_canon_dest)?;
+
+    let canon_dest = canonical_with_missing_tail(dest)?;
+    if canon_dest != planned_canon_dest
+        || !canon_dest.starts_with(&canon_base)
+        || !canon_dest.starts_with(&canon_root)
+    {
+        return Err(SyncError::new(format!(
+            "dirSync destination {} escapes root {}",
+            canon_dest.display(),
+            canon_base.display()
+        )));
+    }
 
     let mut new_files = BTreeMap::new();
 
     for (rel_str, (bytes, src_mode)) in &source_files {
         let dest_file = dest.join(rel_str);
         check_not_protected(&dest_file, protected)?;
+        ensure_parent_within_root(&dest_file, &canon_dest)?;
+        ensure_parent_within_root(&dest_file, base_root)?;
 
         // Ensure no existing directory component between `dest` and `dest_file` is a symlink.
         let mut cur = dest.to_path_buf();
@@ -950,6 +1296,7 @@ fn sync_directory(
             data_dir,
             backup,
             false,
+            protected,
         )?;
         new_files.insert(rel_str.clone(), sha256_hex(bytes));
     }
@@ -960,28 +1307,14 @@ fn sync_directory(
         if new_files.contains_key(old_rel) {
             continue;
         }
-        let old_path = dest.join(old_rel);
-        // Walk components to ensure no symlink traversal.
-        let mut cur = dest.to_path_buf();
-        let mut safe = true;
-        if let Some(parent_rel) = Path::new(old_rel).parent() {
-            for comp in parent_rel.components() {
-                cur.push(comp);
-                match fs::symlink_metadata(&cur) {
-                    Ok(m) if !m.file_type().is_symlink() && m.file_type().is_dir() => {}
-                    _ => {
-                        safe = false;
-                        break;
-                    }
-                }
-            }
-        }
-        if !safe {
+        if !can_prune_obsolete_file(dest, &canon_dest, base_root, old_rel, protected)? {
             continue;
         }
-
+        let old_path = dest.join(old_rel);
         if let Ok(meta) = fs::symlink_metadata(&old_path)
             && meta.file_type().is_file()
+            && !meta.file_type().is_symlink()
+            && canonical_with_missing_tail(&old_path)?.starts_with(&canon_dest)
             && let Ok(existing) = fs::read(&old_path)
             && sha256_hex(&existing) == *old_hash
         {
@@ -1021,6 +1354,52 @@ fn sync_directory(
     let serialized = serde_json::to_string_pretty(&updated)? + "\n";
     atomic_write_file(&manifest_path, serialized.as_bytes(), 0o644)?;
     Ok(())
+}
+
+fn can_prune_obsolete_file(
+    dest: &Path,
+    canon_dest: &Path,
+    base_root: &Path,
+    old_rel: &str,
+    protected: &[PathBuf],
+) -> Result<bool> {
+    if old_rel.contains('\\') {
+        return Err(SyncError::new(format!(
+            "dirSync manifest path contains disallowed backslash: {:?}",
+            old_rel
+        )));
+    }
+    validate_relative_path(old_rel, false)?;
+
+    let mut cur = dest.to_path_buf();
+    if let Some(parent_rel) = Path::new(old_rel).parent() {
+        for comp in parent_rel.components() {
+            cur.push(comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    check_not_protected(&cur, protected)?;
+                    return Err(SyncError::new(format!(
+                        "Refusing symlinked directory component {} during dirSync prune",
+                        cur.display()
+                    )));
+                }
+                Ok(m) => {
+                    check_not_protected(&cur, protected)?;
+                    if !m.file_type().is_dir() {
+                        return Ok(false);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    let old_path = dest.join(old_rel);
+    check_not_protected(&old_path, protected)?;
+    ensure_parent_within_root(&old_path, canon_dest)?;
+    ensure_parent_within_root(&old_path, base_root)?;
+    Ok(true)
 }
 
 fn ensure_git_exclude(target_root: &Path, entry_name: &str) -> Result<()> {

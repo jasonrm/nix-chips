@@ -173,7 +173,7 @@ async function resolveManagedNomadJob(
 
   // Direct Job.ID match when caller passed an explicit job ID (e.g. `deploy logs demo-eng-4120`)
   if (explicitEnv) {
-    const direct = (managed.length > 0 ? managed : jobs).find(
+    const direct = managed.find(
       (j) =>
         j.ID === explicitEnv &&
         (!jobFilter ||
@@ -212,6 +212,12 @@ async function resolveManagedNomadJob(
   );
 }
 
+function normalizeUrlPrefixTag(tag: string): string {
+  const trimmed = tag.trim().toLowerCase();
+  const spaceIdx = trimmed.search(/\s/);
+  return spaceIdx >= 0 ? trimmed.slice(0, spaceIdx) : trimmed;
+}
+
 function extractUrlPrefixTags(
   job: NomadJobPayload["Job"] | undefined,
 ): string[] {
@@ -220,8 +226,8 @@ function extractUrlPrefixTags(
   for (const tg of job.TaskGroups) {
     for (const svc of tg.Services ?? []) {
       for (const tag of svc.Tags ?? []) {
-        if (tag.startsWith("urlprefix-")) {
-          tags.push(tag.toLowerCase());
+        if (tag.toLowerCase().startsWith("urlprefix-")) {
+          tags.push(normalizeUrlPrefixTag(tag));
         }
       }
     }
@@ -247,9 +253,13 @@ async function checkRouteConflicts(
     const otherRoutes = extractUrlPrefixTags(details ?? undefined);
     for (const tag of otherRoutes) {
       if (desiredRoutes.has(tag)) {
-        const hintTarget = other.Meta?.chips_env ?? other.ID;
+        if (other.Meta?.chips_managed === "true") {
+          throw new Error(
+            `Route conflict in namespace "${meta.namespace}": ${tag} is already registered by running managed job "${other.ID}". Stop that job in namespace "${meta.namespace}" first.`,
+          );
+        }
         throw new Error(
-          `Route conflict in namespace "${meta.namespace}": ${tag} is already registered by running job "${other.ID}". Stop it first (e.g. \`deploy rm ${hintTarget}\`).`,
+          `Route conflict in namespace "${meta.namespace}": ${tag} is already registered by unmanaged running job "${other.ID}". Stop or update it via its owning deployment mechanism first.`,
         );
       }
     }
@@ -868,22 +878,27 @@ export async function runDeployCli(
   const buildTasks: Promise<void>[] = [];
 
   if (!opts.skipBuild) {
-    if (localDrvPaths.length > 0 || localArtifactNames.length > 0) {
+    const hasLocalDrvs =
+      localDrvPaths.length > 0 || localArtifactNames.length > 0;
+    const hasLocalCopy = Boolean(targetHost && localStorePaths.length > 0);
+    if (hasLocalDrvs || hasLocalCopy) {
       buildTasks.push(
         (async () => {
-          if (!opts.json) {
-            out(
-              `[build:local] building ${localArtifactNames.join(", ") || `${localDrvPaths.length} derivation(s)`} on ${hostSystem}...`,
+          if (hasLocalDrvs) {
+            if (!opts.json) {
+              out(
+                `[build:local] building ${localArtifactNames.join(", ") || `${localDrvPaths.length} derivation(s)`} on ${hostSystem}...`,
+              );
+            }
+            await nix.buildLocalArtifacts(
+              flakeRef,
+              hostSystem,
+              jobAttr,
+              localArtifactNames,
+              nixEnv,
+              localDrvPaths,
             );
           }
-          await nix.buildLocalArtifacts(
-            flakeRef,
-            hostSystem,
-            jobAttr,
-            localArtifactNames,
-            nixEnv,
-            localDrvPaths,
-          );
           if (targetHost && localStorePaths.length > 0) {
             if (!opts.json) {
               out(

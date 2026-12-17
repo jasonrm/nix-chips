@@ -251,6 +251,19 @@
         };
       };
     };
+
+    nomadJobs.jobs.dupLocalJob = {
+      localArtifacts = {
+        primary = dummyLocalBundle;
+        alias = dummyLocalBundle;
+      };
+      mkBuild = _src: {
+        mkAlias = dummyLocalBundle;
+      };
+      groups.web.tasks.app = {
+        command = "true";
+      };
+    };
   } {};
 
   demoOut = evaluated.config.nomadJobs.output.demo;
@@ -260,6 +273,7 @@
     rev = "rev999";
   };
   batchOut = evaluated.config.nomadJobs.output.batchJob;
+  dupLocalOut = evaluated.config.nomadJobs.output.dupLocalJob;
 
   # Negative assertion probes (each MUST fail evaluation).
   expectFail = name: extraConfig: let
@@ -403,6 +417,7 @@
   devShellEnvJson = pkgs.writeText "devshell-env.json" (builtins.toJSON evaluated.config.devShell.env);
 in
   assert builtins.all (x: x) negativeChecks;
+  assert builtins.length dupLocalOut.meta.localDerivations == 1;
     pkgs.runCommand "nomad-job-and-deploy-test" {
       nativeBuildInputs = [pkgs.bun];
     } ''

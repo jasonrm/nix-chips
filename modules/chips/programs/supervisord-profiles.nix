@@ -3,11 +3,11 @@
   config,
   ...
 }: let
-  inherit (lib) attrValues concatLists concatStringsSep genAttrs listToAttrs mapAttrs mapAttrsToList mkDefault mkIf mkMerge mkOption types unique zipAttrs;
+  inherit (lib) attrValues concatLists concatStringsSep genAttrs listToAttrs mapAttrs mapAttrsToList mkDefault mkIf mkMerge mkOption mkOverride types unique zipAttrs;
   cfg = config.project.profiles;
   metaCfg = config.project.metaProfiles;
   supervisord = "${config.programs.supervisord.output}/bin/supervisord";
-  allProfiles = mapAttrs (_: unique) (zipAttrs [cfg metaCfg]);
+  allProfiles = mapAttrs (_: vals: unique (concatLists vals)) (zipAttrs [cfg metaCfg]);
 in {
   options = with types; {
     project.profiles = mkOption {
@@ -54,7 +54,7 @@ in {
     (mkIf (cfg != {}) {
       programs.supervisord.groups = cfg;
       programs.supervisord.programs = genAttrs (concatLists (attrValues cfg)) (_: {
-        autostart = mkDefault false;
+        autostart = mkOverride 1400 false;
       });
     })
     (mkIf (config.programs.supervisord.enable && (cfg != {} || metaCfg != {})) {

@@ -18,6 +18,8 @@
     filterAttrs
     hasPrefix
     listToAttrs
+    literalExpression
+    literalMD
     mapAttrsToList
     mkEnableOption
     mkOption
@@ -81,6 +83,10 @@
     )
     cfg.hooks
   );
+
+  activateWhenViolations = mapAttrsToList (
+    name: _: "hook '${name}' uses phase = \"activate\" and must set when = \"always\" (activate hooks run on every shell activation for outer-shell exports)"
+  ) (filterAttrs (_: h: h.phase == "activate" && h.when != "always") cfg.hooks);
 
   topoSortPhase = ph: let
     phaseHooks = filterAttrs (_: h: h.phase == ph) cfg.hooks;
@@ -301,6 +307,28 @@
       #!${pkgs.bash}/bin/bash
       set -euo pipefail
 
+      ${optionalString (config.dir.project != null) ''
+        __chips_project_dir=${escapeShellArg config.dir.project}
+        if [ -z "$__chips_project_dir" ]; then
+          echo "nix-chips: error: dir.project must not be empty" >&2
+          exit 1
+        fi
+        case "$__chips_project_dir" in
+          *$'\n'*)
+            echo "nix-chips: error: dir.project must not contain newlines" >&2
+            exit 1
+            ;;
+        esac
+        if [ -L "$__chips_project_dir" ] && [ ! -e "$__chips_project_dir" ]; then
+          echo "nix-chips: error: dir.project ($__chips_project_dir) is a dangling symlink" >&2
+          exit 1
+        fi
+        if [ -e "$__chips_project_dir" ] && [ ! -d "$__chips_project_dir" ]; then
+          echo "nix-chips: error: dir.project ($__chips_project_dir) exists and is not a directory" >&2
+          exit 1
+        fi
+      ''}
+
       ${dataDirInit}
       __chips_hash=${escapeShellArg hooksHash}
       __chips_rc=""
@@ -457,12 +485,14 @@ in {
       pkgs = mkOption {
         type = attrs;
         default = pkgs;
+        defaultText = literalExpression "pkgs";
         description = "Package set used to construct the development shell.";
       };
 
       stdenv = mkOption {
         type = package;
         default = cfg.pkgs.stdenv;
+        defaultText = literalExpression "pkgs.stdenv";
         description = "Stdenv used for pkgs.mkShell.";
       };
 
@@ -490,7 +520,7 @@ in {
       };
 
       hooks = mkOption {
-        type = attrsOf (submodule {
+        type = attrsOf (submodule ({config, ...}: {
           options = {
             phase = mkOption {
               type = enum ["dirs" "secrets" "files" "setup" "activate"];
@@ -511,7 +541,11 @@ in {
                   default = [];
                 };
               });
-              default = "generation";
+              default =
+                if config.phase == "activate"
+                then "always"
+                else "generation";
+              defaultText = literalMD ''`"generation"`, or `"always"` when `phase == "activate"`'';
             };
             onError = mkOption {
               type = enum ["fail" "warn"];
@@ -521,7 +555,7 @@ in {
               type = lines;
             };
           };
-        });
+        }));
         default = {};
         description = "Structured lifecycle hooks executed in deterministic phase and dependency order.";
       };
@@ -552,6 +586,10 @@ in {
         {
           assertion = phaseOrderViolations == [];
           message = "devShell.hooks cross-phase dependency errors:\n${concatMapStringsSep "\n" (m: "  - ${m}") phaseOrderViolations}";
+        }
+        {
+          assertion = activateWhenViolations == [];
+          message = "devShell.hooks activate phase errors:\n${concatMapStringsSep "\n" (m: "  - ${m}") activateWhenViolations}";
         }
       ]
       ++ map (ph: {
