@@ -23,6 +23,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: DeterminateSystems/nix-installer-action@v23
+        with:
+          determinate: false
       - uses: cerbernix/client-testing@master
         if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
         with:
@@ -32,4 +34,4 @@ jobs:
           DATA_OUT="$(nix build .#docs-data --no-link --print-out-paths)"
           rm -rf docs/public/data && mkdir -p docs/public/data
           cp -R "$DATA_OUT"/. docs/public/data/ && chmod -R u+w docs/public/data
-          nix shell nixpkgs#bun -c sh -c 'cd docs && bun install --frozen-lockfile && bun run build'
+          nix shell --inputs-from . nixpkgs#bun -c sh -c 'cd docs && bun install --frozen-lockfile && bun run build'
