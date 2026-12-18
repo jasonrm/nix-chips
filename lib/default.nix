@@ -65,5 +65,4 @@ in {
   inherit testing;
   mkFlake = import ./mkFlake.nix inputs;
   traefik = import ./traefik.nix {inherit (nixpkgs) lib;};
-  overlays.unstable = throw "nix-chips: chips.lib.overlays.unstable was removed; pkgs.unstable is provided automatically when nixpkgs-unstable is in inputs";
 }

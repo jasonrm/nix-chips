@@ -124,16 +124,24 @@
       inherit inputs;
       systems = [system];
       outputs.meta.a = 1;
+      outputs.lib.mkProject = {systems}: self.lib.mkFlake {inherit inputs systems;};
     }
     {
       sources.devShells = ./eval-matrix/devShells;
       outputs.meta.b = 2;
+      outputs.lib.disabled = pkgs.lib.mkIf false "unused";
     }
   ];
-  # Exercise the public mkFlake through a downstream nixpkgs fixed point.
+  # A kit can re-export a constructor alongside another module's metadata.
+  project = composableFlake.lib.mkProject {systems = [system];};
+  conflicting = self.lib.mkFlake [
+    {inherit inputs;}
+    {outputs.lib.mkProject = x: x;}
+    {outputs.lib.mkProject = _: {};}
+  ];
   consumer = import inputs.nixpkgs {
     inherit system;
-    overlays = [composableFlake.overlays.default];
+    overlays = [project.overlays.default];
   };
 in {
   format = pkgs.runCommand "check-format" {nativeBuildInputs = [pkgs.alejandra];} ''
@@ -157,6 +165,9 @@ in {
   assert !portCollision.success;
   # The wrapped overlay recursed while resolving cargo from rustPackages.
   assert builtins.seq consumer.cargo.drvPath true;
+  assert builtins.functionArgs composableFlake.lib.mkProject == {systems = false;};
+  assert !(composableFlake.lib ? disabled);
+  assert !(builtins.tryEval conflicting.lib.mkProject).success;
   assert composableFlake.meta
   == {
     a = 1;

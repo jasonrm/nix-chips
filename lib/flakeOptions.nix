@@ -1,5 +1,20 @@
 {lib, ...}: let
   inherit (lib) genAttrs isDerivation mkOption types;
+  # Merge output namespaces, never function results. Wrapping a constructor
+  # loses its argument names and forces the overlay fixed point it returns.
+  outputValue = lib.mkOptionType {
+    name = "flakeOutput";
+    description = "flake output";
+    merge = loc: defs: let
+      namespace = v: builtins.isAttrs v && !lib.isStringLike v && !(v ? _type) && !(v ? __functor);
+    in
+      if builtins.all (d: namespace d.value) defs
+      # Strict attrsOf inspects each child's outer form to omit mkIf false keys.
+      then (types.attrsOf outputValue).merge loc defs
+      else if builtins.any (d: builtins.isAttrs d.value || builtins.isFunction d.value) defs
+      then lib.mergeOneOption loc defs
+      else lib.mergeEqualOption loc defs;
+  };
   mergeAttrs = a: b:
     if builtins.isAttrs a && builtins.isAttrs b && !isDerivation a && !isDerivation b
     then a // b
@@ -22,7 +37,7 @@ in {
       type = types.attrs;
       description = "Consuming flake inputs (`inherit inputs;`).";
     };
-    outputs = mkOpt (types.attrsOf types.anything) {} "Extra top-level flake outputs.";
+    outputs = mkOpt (types.attrsOf outputValue) {} "Extra flake outputs. Namespaces merge recursively; functions must have a single definition.";
     systems = mkOpt (types.listOf types.str) ["aarch64-darwin" "aarch64-linux" "x86_64-linux"] "Target systems.";
     sources = genAttrs ["apps" "checks" "devShells" "packages" "dockerImages" "nomadJobs" "nixosModules" "nixosConfigurations" "darwinConfigurations" "homeConfigurations"] (
       n: mkOpt (types.nullOr types.path) null "Directory containing ${n}."
