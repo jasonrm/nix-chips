@@ -9,7 +9,7 @@
   nginxDir = "${config.dir.data}/nginx";
   tempDirs = ["client_body_temp" "proxy_temp" "fastcgi_temp" "uwsgi_temp" "scgi_temp"];
   conf = pkgs.runCommand "nginx.conf" {} ''cp ${config.environment.etc."nginx/nginx.conf".source} $out && substituteInPlace $out --replace-quiet "/run/nginx/" "${nginxDir}/"'';
-  execCmd = pkgs.writeShellScriptBin "nginx" "${cfg.preStart}\n${cfg.package}/bin/nginx -c '${conf}' -t\nexec ${cfg.package}/bin/nginx -c '${conf}'";
+  execCmd = pkgs.writeShellScriptBin "nginx" "${cfg.preStart}\n${cfg.package}/bin/nginx -e stderr -c '${conf}' -t\nexec ${cfg.package}/bin/nginx -e stderr -c '${conf}'";
 in {
   config = lib.mkIf cfg.enable {
     services.nginx = {

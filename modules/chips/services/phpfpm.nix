@@ -26,7 +26,22 @@
       preferLocalBuild = true;
       __structuredAttrs = true;
     }
-    ''{ [ -f "$phpPackage/lib/php.ini" ] && cat "$phpPackage/lib/php.ini" || [ -f "$phpPackage/etc/php.ini" ] && cat "$phpPackage/etc/php.ini" || true; printf "\n%s\n" "$phpOptions"; } > $out'';
+    ''
+      if [ -f "$phpPackage/lib/php.ini" ]; then
+        cat "$phpPackage/lib/php.ini" > "$out"
+      elif [ -f "$phpPackage/etc/php.ini" ]; then
+        cat "$phpPackage/etc/php.ini" > "$out"
+      fi
+      printf "\n%s\n" "$phpOptions" >> "$out"
+    '';
+
+  fpmCmd = pool: p:
+    pkgs.writeShellScript "phpfpm-${pool}" ''
+      # Skip the wrapper's default scan of the package ini we already merged.
+      # Keep any additional scan directories explicitly supplied by the caller.
+      export PHP_INI_SCAN_DIR="''${PHP_INI_SCAN_DIR-}"
+      exec ${p.phpPackage}/bin/php-fpm -F -c ${phpIni pool p} --fpm-config "$@"
+    '';
 
   fpmCfgText = pool: p: includeEnv: let
     raw = cfg.extraPhpEnv // (p.phpEnv or {});
@@ -45,7 +60,6 @@
 
   envWrapper = pool: p: let
     baseCfg = pkgs.writeText "phpfpm-${pool}-base.conf" (fpmCfgText pool p false);
-    iniFile = phpIni pool p;
     peLines = concatStringsSep "\n" (mapAttrsToList (n: v: "env[${n}] = ${toEnvStr v}") (filterAttrs (_: v: v != "") p.phpEnv));
     exScript = concatStringsSep "\n" (mapAttrsToList (n: v: ifThen (v == "") ''[ -z "''${ef[${escapeShellArg n}]+x}" ] && um[${escapeShellArg n}]=1'' ''[ -z "''${ef[${escapeShellArg n}]+x}" ] && { ex[${escapeShellArg n}]=1; printf '%s\n' ${escapeShellArg "env[${n}] = ${toEnvStr v}"} >> "$tc"; }'') (filterAttrs (k: _: !(p.phpEnv ? ${k})) cfg.extraPhpEnv));
     inh = filter (n: builtins.match "[A-Za-z_][A-Za-z0-9_]*" n != null && !(isRes n)) (unique p.inheritEnv);
@@ -78,7 +92,7 @@
       [ "''${#um[@]}" -gt 0 ] && [ -z "''${sk[CHIPS_PHP_UNSET_KEYS]+x}" ] && { ul=("''${!um[@]}"); printf 'env[CHIPS_PHP_UNSET_KEYS] = "%s"\n' "$(IFS=,; printf '%s' "''${ul[*]}")" >> "$tc"; }
       ${pkgs.coreutils}/bin/mv -fT "$tc" "$rc"; ${pkgs.coreutils}/bin/rm -f "$te"; trap - EXIT
       ua=(-u CHIPS_PHP_UNSET_KEYS -u CHIPS_CLI_PHP_UNSET_KEYS); for uk in "''${!um[@]}"; do ua+=(-u "$uk"); done
-      exec ${pkgs.coreutils}/bin/env "''${ua[@]}" ${p.phpPackage}/bin/php-fpm -F -c ${iniFile} --fpm-config "$rc"
+      exec ${pkgs.coreutils}/bin/env "''${ua[@]}" ${fpmCmd pool p} "$rc"
     '';
 
   hasRuntime = any (p: p.envFiles != [] || p.inheritEnv != []) (builtins.attrValues cfg.pools);
@@ -123,6 +137,7 @@ in {
   };
 
   config = mkIf (cfg.enable || cfg.pools != {}) {
+    services.phpfpm.settings.error_log = mkDefault "/dev/stderr";
     assertions = [
       {
         assertion = badKeys == [];
@@ -136,7 +151,7 @@ in {
       nameValuePair "phpfpm-${pool}" {
         command =
           ifThen (p.envFiles != [] || p.inheritEnv != []) "${envWrapper pool p}"
-          "${pkgs.coreutils}/bin/env -u CHIPS_PHP_UNSET_KEYS -u CHIPS_CLI_PHP_UNSET_KEYS ${concatMapStringsSep " " (k: "-u ${escapeShellArg k}") empties} ${p.phpPackage}/bin/php-fpm -F -c ${phpIni pool p} --fpm-config ${pkgs.writeText "phpfpm-${pool}.conf" (fpmCfgText pool p true)}";
+          "${pkgs.coreutils}/bin/env -u CHIPS_PHP_UNSET_KEYS -u CHIPS_CLI_PHP_UNSET_KEYS ${concatMapStringsSep " " (k: "-u ${escapeShellArg k}") empties} ${fpmCmd pool p} ${pkgs.writeText "phpfpm-${pool}.conf" (fpmCfgText pool p true)}";
       })
     cfg.pools;
   };

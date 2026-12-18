@@ -12,13 +12,13 @@
       ${lib.optionalString q.fifo "contentBasedDeduplication = ${lib.boolToString q.contentBasedDeduplication}"}
       defaultVisibilityTimeout = ${toString q.defaultVisibilityTimeout} seconds
       delaySeconds = ${toString q.delaySeconds} seconds
-      ${lib.optionalString (q.deadLetterQueue != null) ''deadLettersQueue { name = "${q.deadLetterQueue.name}"; maxReceiveCount = ${toString q.deadLetterQueue.maxReceiveCount} }''}
+      ${lib.optionalString (q.deadLetterQueue != null) ''deadLettersQueue { name = "${q.deadLetterQueue.name}", maxReceiveCount = ${toString q.deadLetterQueue.maxReceiveCount} }''}
     }
   '';
   genConf = pkgs.writeText "elasticmq.conf" ''
     include classpath("application.conf")
-    node-address { protocol = "http"; host = "${cfg.bindAddress}"; port = ${toString cfg.port}; context-path = "" }
-    rest-sqs { enabled = true; bind-port = ${toString cfg.port}; bind-hostname = "${cfg.bindAddress}"; sqs-limits = strict }
+    node-address { protocol = "http", host = "${cfg.bindAddress}", port = ${toString cfg.port}, context-path = "" }
+    rest-sqs { enabled = true, bind-port = ${toString cfg.port}, bind-hostname = "${cfg.bindAddress}", sqs-limits = strict }
     ${lib.optionalString (cfg.queues != {}) "queues {\n${lib.concatStringsSep "\n" (lib.mapAttrsToList renderQ cfg.queues)}\n}"}
   '';
   conf = ifThen (cfg.configFile != null) cfg.configFile genConf;

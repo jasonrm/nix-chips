@@ -61,7 +61,20 @@
           rabbitmq.enable = true;
           mailpit.enable = true;
           victorialogs.enable = true;
-          elasticmq.enable = true;
+          elasticmq = {
+            enable = true;
+            queues = {
+              reports.deadLetterQueue.name = "failed";
+              failed = {};
+            };
+          };
+          phpfpm.pools.frontend = {
+            phpPackage = pkgs.php.buildEnv {extraConfig = "memory_limit = 512M";};
+            settings = {
+              pm = "static";
+              "pm.max_children" = 2;
+            };
+          };
           garage.enable = true;
           dynamodb.enable = true;
           imgproxy.enable = true;
@@ -148,6 +161,33 @@ in {
     alejandra --check ${nixSrc}
     touch "$out"
   '';
+
+  service-configs = let
+    programs = fullStack.config.programs.supervisord.programs;
+    mq = fullStack.config.services.elasticmq;
+    checkQueues = pkgs.writeText "CheckQueues.java" ''
+      import com.typesafe.config.ConfigFactory;
+      import org.elasticmq.server.config.ElasticMQServerConfig;
+      class CheckQueues {
+        public static void main(String[] args) {
+          var config = new ElasticMQServerConfig(ConfigFactory.load());
+          if (config.baseQueues().size() != 2) throw new AssertionError();
+        }
+      }
+    '';
+  in
+    pkgs.runCommand "check-service-configs" {} ''
+      set -o pipefail
+      ${programs.phpfpm-frontend.command} -t 2>&1 | tee fpm.log
+      ${programs.phpfpm-frontend.command} -i | grep '^memory_limit => 512M =>'
+      if grep -i 'already loaded' fpm.log; then exit 1; fi
+      mkdir conf.d
+      echo "memory_limit = 768M" > conf.d/override.ini
+      PHP_INI_SCAN_DIR="$PWD/conf.d" ${programs.phpfpm-frontend.command} -i | grep '^memory_limit => 768M =>'
+      JAVA_TOOL_OPTIONS=${pkgs.lib.escapeShellArg programs.elasticmq.environment.JAVA_TOOL_OPTIONS} \
+        ${pkgs.jdk}/bin/java -cp ${mq.package}/share/elasticmq-server/elasticmq-server.jar ${checkQueues}
+      touch "$out"
+    '';
 
   typecheck-lint =
     pkgs.runCommand "check-typecheck-lint" {
