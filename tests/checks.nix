@@ -162,6 +162,44 @@ in {
     touch "$out"
   '';
 
+  shell-entry = let
+    shell = hooks: let
+      projectShell = lib.testing.evalModule {
+        inherit pkgs system;
+        modules = [
+          {
+            devShell = {
+              requireProjectDirectory = true;
+              allowedProjectDirectories = ["../allowed"];
+              hooks = pkgs.lib.mkForce hooks;
+            };
+          }
+        ];
+      };
+    in
+      pkgs.writeText "shell-hook" projectShell.config.devShell.output.shellHook;
+    bare = shell {};
+    setup = shell {probe.script = "echo setup >> runs";};
+  in
+    pkgs.runCommand "check-shell-entry" {} ''
+      mkdir allowed allowed-sibling
+      # The relative allowlist resolves from each entry directory, not the build root.
+      test "$(cd allowed-sibling && realpath ../allowed)" = "$(realpath allowed)"
+      for hook in ${bare} ${setup}; do
+        if (cd allowed-sibling && source "$hook"); then exit 1; fi
+        test ! -e allowed-sibling/.chips
+        test ! -e allowed-sibling/runs
+      done
+      cd allowed
+      source ${bare}
+      profile_rc=$PWD/profile.rc
+      touch "$profile_rc"
+      source ${setup}
+      source ${setup}
+      test "$(cat runs)" = setup
+      touch "$out"
+    '';
+
   service-configs = let
     programs = fullStack.config.programs.supervisord.programs;
     mq = fullStack.config.services.elasticmq;

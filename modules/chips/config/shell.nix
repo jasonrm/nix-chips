@@ -54,10 +54,18 @@
     else ''"$PWD"${optionalString (p != ".") "/${escapeShellArg p}"}'';
   envLines = mapAttrsToList (k: v: "export ${k}=${escapeShellArg v}") cfg.env ++ optional (cfg.pathAdditions != []) ''export PATH="$PATH":${concatStringsSep ":" (map renderPath cfg.pathAdditions)}'';
   allowedDirs = (optional (config.dir.project != null) config.dir.project) ++ cfg.allowedProjectDirectories;
-  checkDirScript = pkgs.writeShellScript "chips-check-project-dir" ''
-    set -euo pipefail; actual=$(${cu}/realpath "$PWD"); ok=0
-    for d in ${escapeShellArgs allowedDirs}; do case "$actual/" in "$(${cu}/realpath -m "$d")"/*) ok=1 ;; esac; done
-    [ "$ok" = 1 ] || { echo "Wrong project directory: $actual (expected: ${concatStringsSep ", " allowedDirs})" >&2; exit 1; }
+  checkDir = optionalString cfg.requireProjectDirectory ''
+    __check_project_dir() {
+      local actual d root
+      actual=$(pwd -P) || return 1
+      for d in ${escapeShellArgs allowedDirs}; do
+        root=$(${cu}/realpath -m -- "$d") || continue
+        case "$actual/" in "$root"/*) return 0 ;; esac
+      done
+      echo "Wrong project directory: $actual" ${escapeShellArg "(expected: ${concatStringsSep ", " allowedDirs})"} >&2
+      return 1
+    }
+    __check_project_dir || exit 1
   '';
 
   safeName = builtins.replaceStrings ["/" " " ":" "*" "?" "[" "]" "\\" "\"" "'" "$"] (builtins.genList (_: "_") 11);
@@ -79,6 +87,7 @@
     text = ''
       #!${pkgs.bash}/bin/bash
       set -euo pipefail
+      ${checkDir}
       ${optionalString (config.dir.project != null) ''
         __p=${escapeShellArg config.dir.project}
         [ -n "$__p" ] && { [ ! -L "$__p" ] || [ -e "$__p" ]; } && { [ ! -e "$__p" ] || [ -d "$__p" ]; } || { echo "nix-chips: error: invalid dir.project ($__p)" >&2; exit 1; }
@@ -87,7 +96,8 @@
         if config.dir.project == null
         then ''"$PWD/.chips"''
         else escapeShellArg config.dir.data
-      }; __hash=${escapeShellArg hooksHash}; ${cu}/mkdir -p "$__data"
+      }; __hash=${escapeShellArg hooksHash}
+      [ -d "$__data" ] || ${cu}/mkdir -p "$__data"
       ${optionalString (config.dir.project == null) ''[ -e "$__data/.gitignore" ] || printf '*\n' > "$__data/.gitignore"''}
       exec {__lfd}>"$__data/.dev-shell.lock"; ${pkgs.flock}/bin/flock -x "$__lfd"
       trap '${pkgs.flock}/bin/flock -u "$__lfd" || true; exec {__lfd}>&-' EXIT
@@ -132,7 +142,8 @@
         case "''${__b:-}" in ""|0|-) __gen=''${__m:-} ;; esac; __gen=''${__gen/./}
       fi
       case "$__gen" in ""|*[!0-9]*) __gen=$(${cu}/date +%s%N) ;; esac
-      __dir_stamp="$__data/.dev-shell.gen.d/$(printf %s "$PWD" | ${cu}/sha256sum | ${cu}/cut -c1-16)"
+      __pwd_hash=$(printf %s "$PWD" | ${cu}/sha256sum)
+      __dir_stamp="$__data/.dev-shell.gen.d/''${__pwd_hash:0:16}"
       __read_stamp "$__data/.dev-shell.gen"; if [ "$__sg" -gt "$(${cu}/date +%s%N)" ]; then __sg=0; fi
       __shared_gen=$__sg; __gen_needed=0; __gen_failed=0
       if [ "$__shared_gen" -gt "$__gen" ] && [ "$__sh" != "$__hash" ]; then echo "nix-chips: cached devShell is older; run 'direnv reload'" >&2
@@ -194,7 +205,7 @@ in {
       buildInputs = cfg.contents;
       shellHook =
         optionalString (envLines != []) "source ${pkgs.writeText "chips.shell.env" (concatStringsSep "\n" envLines)}\n"
-        + optionalString cfg.requireProjectDirectory "${checkDirScript} || return 1 2>/dev/null || exit 1\n"
+        + optionalString (cfg.requireProjectDirectory && setupHooks == []) "${pkgs.writeShellScript "chips-check-project-dir" checkDir} || return 1 2>/dev/null || exit 1\n"
         + optionalString (setupHooks != []) ''
           CHIPS_PROFILE_RC="''${profile_rc:-}" CHIPS_DIRENV_LAYOUT_DIR="$(declare -F direnv_layout_dir >/dev/null 2>&1 && direnv_layout_dir || true)" ${devShellSetup}/bin/dev-shell-setup || return 1 2>/dev/null || exit 1
         ''
