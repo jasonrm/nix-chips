@@ -17,12 +17,9 @@
     lib.mkFlake {
       inherit inputs;
       sources.devShells = ./devShells;
-      outputs = {
-        inherit lib;
-        templates.default = {
-          path = ./templates/default;
-          description = "nix flake new -t github:jasonrm/nix-chips .";
-        };
+      outputs.templates.default = {
+        path = ./templates/default;
+        description = "nix flake new -t github:jasonrm/nix-chips .";
       };
       perSystem = {
         pkgs,
@@ -48,5 +45,7 @@
           docs-data = docsData;
         };
       };
-    };
+    }
+    # types.anything wraps functions, breaking mkFlake's overlay fixed point.
+    // {inherit lib;};
 }

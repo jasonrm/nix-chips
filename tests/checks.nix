@@ -119,7 +119,7 @@
       }
     ];
   });
-  composableFlake = lib.mkFlake [
+  composableFlake = self.lib.mkFlake [
     {
       inherit inputs;
       systems = [system];
@@ -130,6 +130,11 @@
       outputs.meta.b = 2;
     }
   ];
+  # Exercise the public mkFlake through a downstream nixpkgs fixed point.
+  consumer = import inputs.nixpkgs {
+    inherit system;
+    overlays = [composableFlake.overlays.default];
+  };
 in {
   format = pkgs.runCommand "check-format" {nativeBuildInputs = [pkgs.alejandra];} ''
     alejandra --check ${nixSrc}
@@ -150,6 +155,8 @@ in {
   assert builtins.seq traefikStack.config.devShell.output.drvPath true;
   assert !badAddr.success;
   assert !portCollision.success;
+  # The wrapped overlay recursed while resolving cargo from rustPackages.
+  assert builtins.seq consumer.cargo.drvPath true;
   assert composableFlake.meta
   == {
     a = 1;
