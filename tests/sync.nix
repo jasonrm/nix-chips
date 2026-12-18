@@ -47,6 +47,18 @@ in
       printf 'hi\n' > "$w/src"
       printf '{"projectDir":"%s/p","dataDir":"%s/d","entries":[{"name":"f.txt","strategy":"copy","sourcePath":"%s/src"}]}' "$w" "$w" "$w" > "$w/f.json"
       chips-sync files --manifest "$w/f.json" && grep -q '^hi$' "$w/p/f.txt"
+      mkdir -p "$w/p/backend/.zed"
+      settings="$w/p/backend/.zed/settings.json"
+      ln -s ${pkgs.writeText "zed-settings.json" ''{"existing":true}''} "$settings"
+      printf '{"managed":true}' > "$w/managed.json"
+      printf '{"projectDir":"%s/p","dataDir":"%s/d","entries":[{"name":".zed/settings.json","targets":["backend"],"strategy":"merge","format":"jsonc","sourcePath":"%s/managed.json"}]}' "$w" "$w" "$w" > "$w/merge.json"
+      chips-sync files --manifest "$w/merge.json"
+      test ! -L "$settings"
+      ${lib.getExe pkgs.jq} -e '. == {existing:true, managed:true}' "$settings"
+      rm "$settings"
+      ln -s "$w/managed.json" "$settings"
+      if chips-sync files --manifest "$w/merge.json"; then exit 1; fi
+      test -L "$settings"
       chips-sync serve-static --help >/dev/null
       test -f "${cfg.secrets.sourceTree}/db.env.age" && touch "$out"
     ''

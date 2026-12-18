@@ -188,7 +188,12 @@ impl Ctx<'_> {
             return err("Destination is a dir");
         }
         if m.file_type().is_symlink() {
-            let r = ensure_within(dest, base)?;
+            // Previous generations linked generated files into the project. Read the
+            // immutable input, but let write_reg replace the link, never its target.
+            let r = match fs::canonicalize(dest) {
+                Ok(path) if path.starts_with("/nix/store") => path,
+                _ => ensure_within(dest, base)?,
+            };
             check_unprotected(&r, self.prot)?;
             return Ok(fs::read(r).ok());
         }
